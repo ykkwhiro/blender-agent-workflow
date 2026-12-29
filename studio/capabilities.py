@@ -99,6 +99,13 @@ def describe(project):
         "actual_instances":"local process inventory via component_host --runtime-out; external adapters require connection",
         "diagnosis":"output.diagnose contains changed/new/reminder anomaly evidence; no automatic launch",
         "launches_llm":False,"mutates_board":False}
+    out["capabilities"]["human_notification_policy"]={
+        "status":"available","entry":"python -m studio.human_notify --capabilities",
+        "requires":["trusted monitor input","private project-specific notification state",
+                    "trusted host decision/milestone signal adapter","claim with unique attempt generation and confirmed delivery receipts"],
+        "notification_delivery":"requires_host_adapter","sends_messages":False,
+        "mutates_board":False}
+    out["installation"]["verify"].append("python tests/human_notify_test.py")
     out["capabilities"]["human_review_ui"]={"status":"available","entry":"launcher.review_viewer","read_only":True,"requires":["local private viewer access","fresh queue/monitor and evidence snapshots"]}
     out["capabilities"]["doctor"]={"status":"available","entry":"studio.doctor","launches_llm":False}
     out["installation"]["verify"] += ["python tests/monitor_test.py","node tests/monitor_connector_test.js","python tests/monitor_service_test.py"]
