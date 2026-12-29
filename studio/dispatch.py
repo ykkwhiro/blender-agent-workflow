@@ -25,6 +25,7 @@ ACTIONS = [
     "capabilities",
     "queue",
     "tick",
+    "claim-ready",
     "quality-render",
     "quality-ready",
     "resume",
@@ -581,9 +582,40 @@ class Queue:
         r.pop("quality_pending",None)
         return self.save(r,"quality_ready",{"launch":True,"job":self.job(r)})
 
+    def select_ready(self, x):
+        """Select one admitted worker without modifying the scheduler or other rows."""
+        need(not self.research_only, "RESEARCH_ONLY")
+        need(set(x) == {"issue", "expected_seq", "expected_head", "reason"},
+             "CLAIM_READY_FIELDS")
+        issue = x["issue"]
+        need(type(issue) in (str, int) and re.fullmatch(r"[1-9][0-9]*", str(issue)),
+             "CLAIM_READY_ISSUE")
+        n = str(issue)
+        need(type(x["expected_seq"]) is int and x["expected_seq"] == self.board["seq"],
+             "STALE_SELECTION_SEQ")
+        head = x["expected_head"]
+        need(isinstance(head, str) and re.fullmatch("[0-9a-f]{64}", head)
+             and head == self.board["heads"].get(n), "STALE_SELECTION_HEAD")
+        reason = text(x["reason"])
+        row = self.rows[n]
+        need(row["state"] == "ready" and not row.get("quality_pending")
+             and row.get("basis") == self.basis, "NOT_READY_WORKER")
+        for rank, option in enumerate(self.eligible, 1):
+            if option["role"] == "worker" and option["issue"] == n:
+                first = self.eligible[0]
+                need(first["role"] == "worker", "NOT_WORKER_TURN")
+                return option, dict(action="claim-ready", reason=reason, issue=n,
+                                    expected_seq=x["expected_seq"], expected_head=head,
+                                    priority=option["priority"], normal_rank=rank,
+                                    normal_first=first["issue"], normal_priority=first["priority"])
+        raise ValueError("INELIGIBLE_WORKER")
+
     def handle(self, cmd, x):
         if cmd == "queue":
             out = self.status()
+            if out["next"] and out["next"]["role"] == "worker":
+                out["ready_heads"] = {o["issue"]: self.board["heads"][o["issue"]]
+                                      for o in self.eligible if o["role"] == "worker"}
             if out["next"] and out["next"]["role"] == "research":
                 n = out["next"]["issue"]
                 r = self.rows.get(n, {})
@@ -616,22 +648,32 @@ class Queue:
         if cmd in ("quality-render","quality-ready"):
             need(not self.research_only,"RESEARCH_ONLY")
             return self.quality_action(cmd,x)
+        selection = None
+        if cmd == "claim-ready":
+            need(not self.outbox_status.get("hard_block") and not self.outbox_status.get("posting")
+                 and not self.outbox_status.get("completed_unregistered")
+                 and not any(f.get("state") == "posting" for e in self.inspections.values()
+                             for f in e["findings"]), "OUTBOX_PENDING")
+            option, selection = self.select_ready(x)
         if self.project.workflow and not self.research_only:
             if cmd=="retry" and x.get("event") in self.inspections:return inspection_flow.retry(self,x["event"],x)
             if x.get("job") in self.active_rows and self.active_rows[x["job"]]["role"]=="inspection":
                 return inspection_flow.callback(self,self.active_rows[x["job"]],cmd,x)
-            if cmd=="tick":
-                if self.outbox_status.get("completed_unregistered"):return self.status()
+            if cmd in ("tick", "claim-ready"):
+                if self.outbox_status.get("completed_unregistered"):
+                    need(cmd == "tick", "OUTBOX_PENDING")
+                    return self.status()
                 pending=inspection_flow.next_event(self)
                 # An uncertain external POST always takes precedence; after a
                 # verified Issue, admit one available normal role before making
                 # the next publication. If no role is available, keep publishing.
                 if pending and (self.outbox_status.get("posting") or not self.eligible or not self.board.get("outbox_prefer_claim")):
+                    need(cmd == "tick", "OUTBOX_PENDING")
                     return inspection_flow.publish_next(self,pending)
-        if cmd == "tick":
+        if cmd in ("tick", "claim-ready"):
             if not self.eligible:
                 return self.status()
-            o = self.eligible[0]
+            o = option if selection else self.eligible[0]
             if self.project.workflow and self.board.get("outbox_prefer_claim"):self.board["outbox_prefer_claim"]=False
             n = o["issue"]
             if o["role"]=="inspection":return inspection_flow.claim(self,self.inspections[o["event"]])
@@ -678,7 +720,10 @@ class Queue:
                     # state changes still invalidate the original snapshot.
                     r["comparison_issues"]=sorted((k for k in self.info if k!=n and k not in self.outbox_hidden),key=int)
                 r["comparison"] = self.research(n,r.get("comparison_issues"))[2]["snapshot"]
-            return self.save(r, "claim", self.quality_reply(r))
+            reply = self.quality_reply(r)
+            if selection:
+                r["selection"] = reply["selection"] = selection
+            return self.save(r, "claim", reply)
         if cmd == "retry":
             n = str(x["issue"])
             r = self.rows[n]
