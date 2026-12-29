@@ -16,7 +16,7 @@ def describe(project):
             "ticket_intake": {"status": "available", "entry": "queue", "requires": ["project issue schema"]},
             "deduplication": {"status": "available", "entry": "research finish", "requires": ["comparison snapshot", "research rationale"]},
             "role_allocation": {"status": "available", "entry": "tick", "requires": ["trusted launcher", "configured role capacity"]},
-            "research_control": {"status": "available", "entry": "python -m studio.control", "requires": ["authenticated connector", "CAS publication", "verified issue receipt"]},
+            "research_control": {"status": "available", "entry": "python -m studio.control", "requires": ["authenticated connector", "complete pinned first-parent history for lifecycle", "CAS publication", "verified issue receipt"]},
             "edit_reservation": {"status": "available", "entry": "start / check / extend", "requires": ["scope groups", "local private model"]},
             "worker_submission": {"status": "available", "entry": "worker finish", "requires": ["current basis hash", "candidate hash", "evidence"]},
             "independent_preacceptance_review": {"status": "available", "entry": "review finish", "requires": ["distinct reviewer", "candidate hash", "verdict"]},
@@ -118,6 +118,15 @@ def describe(project):
         "notification_delivery":"requires_host_adapter","sends_messages":False,
         "mutates_board":False}
     out["installation"]["verify"].append("python tests/human_notify_test.py")
+    out["capabilities"]["durable_work_chat"] = {
+        "status":"available","entry":"durable-start / durable-observe / durable-callback / durable-status",
+        "requires":["private durable_endpoints_v1 configuration","trusted connected host","existing producer CAS and receipt"],
+        "registered_endpoints":len(project.cfg.get("durable_endpoints_v1",{})),
+        "provider_connected":None,"launches_provider":False,
+        "trusted_producer_session":"python -m studio.producer_session --config PRIVATE --live",
+        "history_proof":"full first-parent or process-local verified immutable anchor with live owner receipt/source ref recheck",
+        "actual_execution":"fresh host-attested observations only; not queue claims"}
+    out["installation"]["verify"].extend(["python tests/durable_cli_test.py","python tests/durable_session_test.py","python tests/durable_origin_test.py","node tests/connector_control_test.js"])
     out["capabilities"]["human_review_ui"]={"status":"available","entry":"launcher.review_viewer","read_only":True,"requires":["local private viewer access","fresh queue/monitor and evidence snapshots"]}
     out["capabilities"]["doctor"]={"status":"available","entry":"studio.doctor","launches_llm":False}
     out["installation"]["verify"] += ["python tests/monitor_test.py","node tests/monitor_connector_test.js","python tests/monitor_service_test.py"]

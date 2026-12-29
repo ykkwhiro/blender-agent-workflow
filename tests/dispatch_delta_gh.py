@@ -25,7 +25,8 @@ with (root/"lock").open("a") as lock:
             a,b=path[8:].split("?")[0].split("...")
             reply({"status":"ahead" if db["commits"][b]["parents"]==[a] else "diverged","merge_base_commit":{"sha":a}})
         if path.startswith("git/matching-refs/"):
-            reply([{"ref":ref,"object":{"sha":db["refs"][ref]}}] if ref in db["refs"] else [])
+            wanted="refs/"+path.split("git/matching-refs/",1)[1]
+            reply([{"ref":wanted,"object":{"sha":db["refs"][wanted]}}] if wanted in db["refs"] else [])
         if path.startswith("git/commits/"):
             c=db["commits"][path.split("/")[-1]]; reply({"sha":path.split("/")[-1],"tree":{"sha":c["tree"]},"parents":[{"sha":p} for p in c["parents"]]})
         if path.startswith("contents/queue.json?ref="):
@@ -37,6 +38,22 @@ with (root/"lock").open("a") as lock:
     if method=="POST" and path in ("git/trees","git/commits"):
         k=hashlib.sha1((uuid.uuid4().hex+path).encode()).hexdigest()
         db["trees" if path=="git/trees" else "commits"][k]=payload
+        # Offline fixture only: emulate an external owner edit during the
+        # createCommit request, after producer's pre-CAS snapshot.
+        sentinel=root/"edit-owner-during-commit"
+        if path=="git/commits" and sentinel.exists():
+            req=json.loads(sentinel.read_text());sentinel.unlink()
+            for note in db["issues"][req["issue"]]["notes"]:
+                if note["id"]==req["id"]:note["body"]+=" edited during CAS"
+        move=root/"move-basis-during-commit"
+        if path=="git/commits" and move.exists():
+            req=json.loads(move.read_text());move.unlink()
+            assert req["commit"] in db["commits"]
+            db["refs"]["refs/heads/"+req["branch"]]=req["commit"]
+        mutate=root/"mutate-model-during-commit"
+        if path=="git/commits" and mutate.exists():
+            mutate.unlink()
+            with (root/"seed.blend").open("ab") as f:f.write(b"fixture-corruption")
         reply({"sha":k},True)
     if path=="git/refs" or path.startswith("git/refs/"):
         p=payload["sha"]

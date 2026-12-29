@@ -6,6 +6,8 @@ from .project import load
 from .issue_store import GitHub
 from .block_migration import migrate
 
+from .durable import migration_config
+
 def validate_pair(old,new):
     need(old.component and new.component and "dynamic_v1" in new.model,"DYNAMIC_MIGRATION_SOURCE")
     if "dynamic_v1" in old.model:
@@ -13,6 +15,7 @@ def validate_pair(old,new):
         need(not a.get("allow_color") and b==dict(a,allow_color=True,max_color_change=b.get("max_color_change",.025)),"DYNAMIC_COLOR_UPGRADE_ONLY")
     expected=deepcopy(old.cfg);expected["model"]["dynamic_v1"]=new.model["dynamic_v1"]
     if "geometry_v1" in old.model:expected["model"]["geometry_v1"]["protected"]=new.model["geometry_v1"]["protected"]
+    migration_config(old,new,expected)
     need(data(expected)==data(new.cfg) and old.identity!=new.identity,"NON_DYNAMIC_CONFIG_CHANGE")
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--source",required=True);p.add_argument("--target",required=True)

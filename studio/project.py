@@ -55,6 +55,8 @@ class Project:
         s = cfg["scopes"]
         need(isinstance(s, dict) and (s or cfg["model"].get("dynamic_v1")) and all(isinstance(k, str) and k and isinstance(v, list)
              and v and all(isinstance(g, str) and g for g in v) for k, v in s.items()), "CONFIG_SCOPE")
+        from .durable import endpoints,origins
+        endpoints(self);origins(self)
         m = cfg["model"]
         need(Path(m["root"]).is_absolute(), "CONFIG_MODEL_ROOT")
         for field in ("seed_file", "candidate_directory"):
@@ -120,7 +122,7 @@ class Project:
         # Capacity tuning does not rewrite history; incompatible project/lock/model policies do.
         # Absolute local directory can differ on a metadata-only research runner.
         policy = {k: v for k, v in self.cfg.items() if k not in
-                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1"}}
+                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "durable_endpoints_v1", "migration_origins_v1"}}
         policy["model"] = {k: v for k, v in self.model.items() if k != "root"}
         return sha(data(policy))
 

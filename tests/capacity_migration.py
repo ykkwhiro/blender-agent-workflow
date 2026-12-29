@@ -80,6 +80,8 @@ class Capacity(unittest.TestCase):
             read,write=Mock(),Mock()
             rev,b,issues=deepcopy(self.snap)
             if case=='changed_issue':issues['23']['body']+='!'
+            read.state_history.return_value=[(rev if seq==b["seq"] else format(seq+1,"040x"),
+                dict(b,seq=seq),format(seq,"040x") if seq else None) for seq in range(b["seq"],-1,-1)]
             read.snapshot.side_effect=[self.snap,('b'*40 if case=='new_tip' else rev,b,issues)]
             write.snapshot.return_value=('c'*40,after if case!='uncertain' else b,issues)
             if case=='conflict':write.commit.side_effect=ValueError('CAS')

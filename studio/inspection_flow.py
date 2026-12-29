@@ -240,6 +240,8 @@ def _prove(q, old_keys, targets):
                          inspection_events=dict(events, **{key:newer}))
             if state == "assigned" and prior.get("outbox_prefer_claim"):
                 prior["outbox_prefer_claim"] = False
+            from .durable import inspection_proof
+            inspection_proof(q,board,child,row,newer,prior)
             need(data(prior) == data(child), "INSPECTION_MIXED_WRITE")
             proof[key][state] = child_rev
         child, child_rev = board, rev
@@ -294,6 +296,8 @@ def job(q,r):
 def commit(q,r,reply):
     q.board["seq"]+=1;q.board["transition"]=secrets.token_hex(16)
     r["seq"]=q.board["seq"];r["at"]=datetime.now(UTC).isoformat()
+    from .durable import on_transition
+    on_transition(q,r,"start" if reply.get("run") else "inspection_callback",reply)
     q.store.authorize();q.store.commit(q.rev,q.board)
     return dict(seq=r["seq"],job_id=r.get("job"),state=r["state"],launch=False,run=False)|reply
 

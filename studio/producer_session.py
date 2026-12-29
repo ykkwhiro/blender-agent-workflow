@@ -1,0 +1,100 @@
+"""Trusted single-producer JSONL session; process-local proof cache only.
+
+Start with the operator's private config. There is no server, socket, external
+provider invocation or cache file. One caller sends one command at a time.
+"""
+import argparse,json,sys,subprocess
+from .api import data,need,sha,unique
+from .project import load
+from .issue_store import GitHub
+from .dispatch import Queue,ACTIONS,verified_handle,PostCommitUnknown
+from .capabilities import describe
+from .history_cache import ProofCache
+
+class SessionGitHub(GitHub):
+    def __init__(self,live,project,cache):
+        super().__init__(live,project)
+        self._proof_cache=cache
+        self._proof_candidate=None
+        self._proof_stats=None
+        self._cas_ack=None
+        self._committed=False
+        self._committed_tip=None
+        self._post_verified=False
+    def commit(self,previous,board):
+        tip=super().commit(previous,board)
+        self._cas_ack=previous
+        self._committed=True
+        self._committed_tip=(tip,board["seq"],sha(data(board)))
+        return tip
+
+class ProducerSession:
+    def __init__(self,config,live=False,research_only=False):
+        self.config=config
+        self.live=live
+        self.research_only=research_only
+        self._cache=ProofCache()
+        self._seen_tips={}
+    def _check_seen(self,queue,key):
+        seen=self._seen_tips.get(key)
+        if not seen:return
+        rev,seq,bhash=seen
+        need(queue.rev is not None,"DURABLE_HISTORY_ANCHOR_REF_MISSING")
+        if queue.rev==rev:
+            need(queue.board["seq"]==seq and sha(data(queue.board))==bhash,"DURABLE_SEEN_TIP_CONTENT")
+            return
+        need(queue.board["seq"]>seq,"DURABLE_SEEN_TIP_ROLLBACK")
+        expected=queue.rev;counter=queue.board["seq"]
+        for cur,b,parent in queue.store.state_history(queue.rev):
+            need(cur==expected and b["seq"]==counter,"DURABLE_SEEN_TIP_CHAIN")
+            if cur==queue.rev:need(data(b)==data(queue.board),"DURABLE_SEEN_TIP_CONTENT")
+            if cur==rev:
+                need(b["seq"]==seq and sha(data(b))==bhash,"DURABLE_SEEN_TIP_CONTENT")
+                return
+            need(counter>seq,"DURABLE_SEEN_TIP_FORK")
+            expected=parent;counter-=1
+        raise ValueError("DURABLE_SEEN_TIP_FORK")
+    def execute(self,command):
+        need(type(command) is dict and set(command)=={"action","payload"}
+             and command["action"] in ACTIONS and type(command["payload"]) is dict,"SESSION_COMMAND")
+        action=command["action"];payload=command["payload"];project=load(self.config)
+        if action=="capabilities":return describe(project)
+        readonly=action in ("queue","check","durable-status")
+        need(readonly or self.live or action=="repair-created","USE_QUEUE_FOR_READ_ONLY")
+        store=SessionGitHub(self.live and not readonly,project,self._cache)
+        queue=Queue(store,research_only=self.research_only)
+        known=self._cache.anchor
+        refkey=(project.repository,project.state_ref)
+        need(queue.rev is not None or not (refkey in self._seen_tips or (known and (not known.intact() or
+             known.key[:2]==refkey))),"DURABLE_HISTORY_ANCHOR_REF_MISSING")
+        self._check_seen(queue,refkey)
+        # Record the verified read even if the subsequent action is readonly;
+        # do not promote a proof anchor without a confirmed CAS/readback.
+        original_tip=(queue.rev,queue.board["seq"],sha(data(queue.board))) if queue.rev else None
+        try:out=verified_handle(queue,action,payload)
+        except BaseException:
+            # An acknowledged commit is a known tip even when final receipt
+            # verification failed; refusing later rollback does not authorize it.
+            if store._committed_tip:self._seen_tips[refkey]=store._committed_tip
+            raise
+        if store._committed_tip:self._seen_tips[refkey]=store._committed_tip
+        elif original_tip:self._seen_tips[refkey]=original_tip
+        # Only a confirmed CAS and successful fresh readback of its new tip,
+        # owner receipts and full/anchored history can promote the proof.
+        if store._proof_candidate and store._post_verified and store._committed:
+            self._cache.anchor=store._proof_candidate
+        if store._proof_stats:out["history_proof"]=store._proof_stats
+        return out
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--config",required=True)
+    p.add_argument("--live",action="store_true");p.add_argument("--research-only",action="store_true")
+    a=p.parse_args();session=ProducerSession(a.config,a.live,a.research_only)
+    for line in sys.stdin:
+        try:out=session.execute(json.loads(line,object_pairs_hook=unique))
+        except PostCommitUnknown as e:out=e.result
+        except (ValueError,TypeError,KeyError,IndexError,OSError,AttributeError,RuntimeError,subprocess.TimeoutExpired) as e:
+            out={"error":str(e),"launch":False,"run":False}
+        print(data(out).decode(),flush=True)
+
+if __name__=="__main__":main()

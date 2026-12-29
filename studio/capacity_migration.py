@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from .api import data, need, sha
 from .dispatch import Queue
+from .durable import migration_config,migration_records,verify_migration_history
 from .issue_store import GitHub
 from .project import load
 
@@ -23,6 +24,7 @@ def validate_pair(old, new):
     expected["total_limit"]=small.total_limit+n
     need(large.worker_ids[:len(small.worker_ids)]==small.worker_ids,"NON_CAPACITY_CHANGE")
     expected["worker_ids"]+=large.worker_ids[len(small.worker_ids):]
+    migration_config(small,large,expected)
     # Compare the complete config, including values omitted by Project.identity.
     need(data(large.cfg) == data(expected) and small.identity != large.identity,
          "NON_CAPACITY_CHANGE")
@@ -55,6 +57,7 @@ def prepare(old, new, rev, board, issues, *, validator=validate_pair, kind="capa
     after = deepcopy(board)
     after.update(project=new.identity, seq=board["seq"]+1,
                  transition=sha(data([kind,rev,new.identity,board["seq"]]))[:32])
+    history_hash=migration_records(board,after)
     target = checked(new,rev,after,issues)
     need(target.rows == before.rows and target.reserved == before.reserved, "LOST_RECORDS")
     status = target.status()
@@ -62,7 +65,7 @@ def prepare(old, new, rev, board, issues, *, validator=validate_pair, kind="capa
                    target_seq=after["seq"], source_identity=old.identity, target_identity=new.identity,
                    source_config=sha(data(old.cfg)), target_config=sha(data(new.cfg)),
                    basis=board["basis"], active=0, reservations=0, receipts_verified=len(target.rows),
-                   heads_sha256=sha(data(board["heads"])), records_sha256=sha(data(target.rows)),
+                   durable_history_sha256=history_hash,heads_sha256=sha(data(board["heads"])), records_sha256=sha(data(target.rows)),
                    pending_sha256=sha(data(board["pending"])), discovery_sha256=sha(data(before.info)),
                    board_sha256=sha(data(after)), capacity=new.capacity, worker_ids=new.worker_ids,
                    ready_backlog=new.ready_backlog, total_limit=new.total_limit,
@@ -75,6 +78,7 @@ def migrate(old,new,reader,writer=None,*,stopped=False,expected=None):
     if writer is not None:
         need(stopped and expected, "PAUSE_AND_PIN_REQUIRED")
     snapshot=reader.snapshot()
+    verify_migration_history(reader,snapshot)
     after, plan=prepare(old,new,*snapshot)
     if writer is not None:
         need(plan["plan_sha256"] == expected, "STALE_PLAN")

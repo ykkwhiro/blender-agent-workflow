@@ -1,6 +1,7 @@
 """Durable local rehearsal for separate process callbacks."""
 
 import argparse
+from copy import deepcopy
 import fcntl
 import json
 import os
@@ -56,8 +57,20 @@ class Rehearsal:
         )
         self.save()
 
+    def state_history(self, revision):
+        # Simulated immutable first-parent chain; the production GitHub
+        # transport still uses its authenticated remote object reads.
+        h=self.state.get("history",{})
+        for seq in range(revision,-1,-1):
+            need(str(seq) in h,"REHEARSAL_HISTORY_MISSING")
+            yield seq,deepcopy(h[str(seq)]),seq-1 if seq else None
+
     def commit(self, previous, board):
         need(self.state["board"]["seq"] == previous, "STALE")
+        h=self.state.setdefault("history",{})
+        h.setdefault(str(previous),deepcopy(self.state["board"]))
+        need(str(board["seq"]) not in h,"REHEARSAL_HISTORY_REUSE")
+        h[str(board["seq"])]=deepcopy(board)
         self.state["board"] = board
         self.save()
 

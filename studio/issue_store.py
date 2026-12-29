@@ -105,6 +105,12 @@ class GitHub:
         need(board["version"] in (2, 3), "BAD_BOARD")
         return rev, board
 
+    def origin_ref(self,ref):
+        rows=self.api("git/matching-refs/"+ref)
+        exact=[r["object"]["sha"] for r in rows if r["ref"]=="refs/"+ref]
+        need(len(exact)==1,"MIGRATION_ORIGIN_SOURCE_REF")
+        return exact[0]
+
     def state_history(self, revision):
         """Read exact unmerged state chain; never accept caller proof."""
         import re
@@ -266,6 +272,7 @@ class GitHub:
         else:
             ack = self.api("git/refs", "POST", {"ref": "refs/" + self.project.state_ref, "sha": tip})
         need(ack["object"]["sha"] == tip, "UNCERTAIN_CLAIM")
+        return tip
 
     def create_issue(self,title,body):
         ack=self.api("issues","POST",{"title":title,"body":body})

@@ -5,6 +5,8 @@ from .api import data,need
 from .project import load
 from .block_migration import migrate
 from .issue_store import GitHub
+from .durable import migration_config
+
 def validate_pair(old,new):
     need(old.component and new.component,"COMPONENT_ONLY")
     expected=deepcopy(old.cfg);a=old.model["resources"];b=new.model["resources"]
@@ -22,6 +24,7 @@ def validate_pair(old,new):
         scope=k.removesuffix(":block");need(scope not in old.scopes and k==scope+":block","HAIR_UPGRADE_SCOPE")
         expected["model"]["resources"][k]=b[k];expected["scopes"][scope]=[k]
     if "geometry_v1" in old.model:expected["model"]["geometry_v1"]["protected"]=new.model["geometry_v1"]["protected"]
+    migration_config(old,new,expected)
     need(data(expected)==data(new.cfg),"NON_HAIR_UPGRADE_CHANGE")
 def main():
     p=argparse.ArgumentParser();p.add_argument("--source",required=True);p.add_argument("--target",required=True)

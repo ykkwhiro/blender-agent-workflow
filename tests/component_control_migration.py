@@ -1,5 +1,5 @@
 """Metadata-only connector route and drained state planning under component config."""
-import json,sys,copy
+import json,sys,copy,hashlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
 from studio.project import Project,load
@@ -18,18 +18,21 @@ assert migration["board"]["project"]==target.identity and migration["new_state_r
 try:prepare(base,target,"a"*40,old|{"active":{"x":{}}},issues)
 except ValueError as e:assert "DRAIN" in str(e)
 else:raise AssertionError("active migration accepted")
-board=migration["board"];rev="b"*40
+board=migration["board"];rev="b"*40;history=[dict(revision=rev,parent=None,board=copy.deepcopy(board))]
 def call(action,x):
     global board,rev
     payload={"action":action,"input":x,"expected_sha":rev,"board":board,"issues":issues,
              "basis_branch":{"name":board["basis"]["branch"],"commit":{"sha":board["basis"]["commit"]}},
-             "authorization":{"repository":target.repository,"owner":target.owner,"private":True,"push":True}}
+             "authorization":{"repository":target.repository,"owner":target.owner,"private":True,"push":True},
+             "history":history,"history_sources":{"a"*40:[dict(revision="a"*40,parent=None,board=old)]},
+             "source_refs":{base.state_ref:"a"*40}}
     r=plan(target,payload)
     m=r["mutation"]
     if m:
         assert m["ref"]==target.state_ref and m["expected_sha"]==rev and m["force"] is False
         assert m["board"]["basis"]==board["basis"]
-        board=m["board"];rev="c"*40
+        prior=rev;board=m["board"];rev=hashlib.sha1((prior+str(board["seq"])).encode()).hexdigest()
+        history.insert(0,dict(revision=rev,parent=prior,board=copy.deepcopy(board)))
         note=issue
         note["comments"]+=1;note["notes"].append({"id":note["comments"],"user":{"login":target.owner},"body":m["comment"]["body"]})
     return r["result"]

@@ -34,9 +34,50 @@ class ConnectorSnapshot:
         need(self.board["version"] == 3, "MIGRATION_REQUIRED")
         self.mutation = None
         self.required_check = None
+        self.required_history = None
 
     def snapshot(self):
         return self.rev, self.board, self.issues
+
+    def state_history(self, revision):
+        # The same trusted connector caller that supplies the live snapshot
+        # must supply the complete actual immutable history, not a caller
+        # claimed anchor. This planner has no remote transport or cache.
+        self.authorize()
+        main=self.payload.get("history")
+        sources=self.payload.get("history_sources",{});refs=self.payload.get("source_refs",{})
+        need(type(sources) is dict and type(refs) is dict,"TRUSTED_CONNECTOR_ORIGINS")
+        chain=main if revision==self.rev else sources.get(revision)
+        need(type(main) is list and main and type(chain) is list and chain,"TRUSTED_CONNECTOR_HISTORY_REQUIRED")
+        wire=self.payload.get("history_wire")
+        envelope={"history":main,"history_sources":sources,"source_refs":refs}
+        if wire is not None:
+            decoded=json.loads(wire,object_pairs_hook=unique)
+            need(type(wire) is str and (data(decoded)==data(envelope) or
+                 (not sources and not refs and data(decoded)==data(main))),"TRUSTED_CONNECTOR_HISTORY_WIRE")
+        history_digest=sha(wire.encode()) if wire is not None else sha(data(envelope if sources or refs else main))
+        if "history_sha256" in self.payload:
+            need(self.payload["history_sha256"]==history_digest,"TRUSTED_CONNECTOR_HISTORY_DIGEST")
+        def ref(v):return isinstance(v,str) and len(v)==40 and all(c in "0123456789abcdef" for c in v)
+        expected=revision;seen=set()
+        for node in chain:
+            need(type(node) is dict and set(node)=={"revision","parent","board"}
+                 and ref(node["revision"]) and node["revision"]==expected
+                 and node["revision"] not in seen and (node["parent"] is None or ref(node["parent"]))
+                 and type(node["board"]) is dict,"TRUSTED_CONNECTOR_HISTORY_CHAIN")
+            seen.add(node["revision"]);expected=node["parent"]
+            if expected is None:
+                need(len(seen)==len(chain),"TRUSTED_CONNECTOR_HISTORY_CHAIN")
+                if revision==self.rev:self.required_history={"expected_sha":revision,"history_sha256":history_digest,
+                                       "requires_authenticated_connector_readback":True}
+            yield node["revision"],node["board"],node["parent"]
+        need(expected is None,"TRUSTED_CONNECTOR_HISTORY_CHAIN")
+
+    def origin_ref(self,ref):
+        value=self.payload.get("source_refs",{}).get(ref)
+        need(isinstance(value,str) and len(value)==40 and all(c in "0123456789abcdef" for c in value),
+             "TRUSTED_CONNECTOR_ORIGIN_REF")
+        return value
 
     def authorize(self):
         # Attestation is made by the trusted connector caller, not Issue content.
@@ -64,6 +105,7 @@ class ConnectorSnapshot:
             "board": deepcopy(board),
             "comment": None,
             "required_check": self.required_check,
+            "required_history":self.required_history,
             "issues_digest": sha(data(self.issues)),
         }
 
@@ -78,7 +120,8 @@ def plan(project, payload):
     need("vertex_request" not in payload.get("input", {}), "DYNAMIC_REQUIRES_TRUSTED_LOCAL_MODEL")
     store = ConnectorSnapshot(project, payload)
     result = Queue(store, research_only=True).handle(action, payload.get("input", {}))
-    return {"provisional": True, "result": result, "mutation": store.mutation}
+    return {"provisional": True, "result": result, "mutation": store.mutation,
+            "required_history":store.required_history}
 
 
 def main():

@@ -207,6 +207,24 @@ class ParallelTests(unittest.TestCase):
         self.assertTrue(res["advanced"])
         self.assertEqual(self.call("queue")["basis"], c)
 
+    def test_control_start_requires_trusted_history(self):
+        a=self.claim(17,"research");q=self.store.state
+        seed=q["board"]["basis"];seq=q["board"]["seq"]
+        payload={"expected_sha":"f"*40,"board":q["board"],"issues":q["issues"],
+                 "authorization":{"repository":self.project.repository,"owner":self.project.owner,"private":True,"push":True},
+                 "basis_branch":{"name":seed["branch"],"commit":{"sha":seed["commit"]}},
+                 "action":"start","input":{"job":a["job_id"],"thread":"research"}}
+        original=self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError,"TRUSTED_CONNECTOR_HISTORY_REQUIRED"):
+            plan(self.project,payload)
+        chain=[{"revision":"f"*40 if n==seq else format(n+1,"040x"),
+                "parent":format(n,"040x") if n else None,"board":q["history"][str(n)]}
+               for n in range(seq,-1,-1)]
+        result=plan(self.project,payload|{"history":chain})
+        self.assertTrue(result["provisional"]);self.assertTrue(result["result"]["run"])
+        self.assertTrue(result["mutation"]["required_history"]["requires_authenticated_connector_readback"])
+        self.assertEqual(self.path.read_bytes(),original)
+
     def test_control_planner_metadata_only_and_no_writes(self):
         q = self.store.state
         seed = q["board"]["basis"]

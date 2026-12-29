@@ -5,6 +5,7 @@ from .api import data,need,sha
 from .capacity_migration import checked,prepare
 from .issue_store import GitHub
 from .project import load
+from .durable import migration_config,verify_migration_history
 from adapters.blender_blocks import TYPES
 
 def validate_pair(old,new):
@@ -18,10 +19,12 @@ def validate_pair(old,new):
         expected["scopes"][scope]=new.scopes[scope]
     if "geometry_v1" in old.model:
         expected["model"]["geometry_v1"]["protected"]=new.model["geometry_v1"]["protected"]
+    migration_config(old,new,expected)
     need(data(expected)==data(new.cfg) and old.identity!=new.identity,"NON_ADDITIVE_BLOCK_CONFIG")
 
 def migrate(old,new,reader,writer=None,*,expected=None,stopped=False,validator=validate_pair,kind="block-v1"):
     snapshot=reader.snapshot()
+    verify_migration_history(reader,snapshot)
     before=checked(old,*snapshot)
     need(all(x["state"] in ("reviewed","held","duplicate") for x in before.rows.values()),"DRAIN_REQUIRED")
     after,plan=prepare(old,new,*snapshot,validator=validator,kind=kind)

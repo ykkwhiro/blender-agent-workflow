@@ -10,6 +10,8 @@ from .issue_store import GitHub
 from .project import load
 
 
+from .durable import migration_config,verify_migration_history
+
 def validate_pair(old, new):
     need(old.component and new.component and "geometry_v1" not in old.model, "SOURCE")
     expected = deepcopy(old.cfg)
@@ -20,11 +22,13 @@ def validate_pair(old, new):
         need(scope not in old.scopes and key not in old.model["resources"], "NOT_ADDITIVE")
         expected["scopes"][scope] = [key]
         expected["model"]["resources"][key] = new.model["resources"][key]
+    migration_config(old,new,expected)
     need(data(expected) == data(new.cfg) and old.identity != new.identity, "NON_GEOMETRY_CHANGE")
 
 
 def migrate(old, new, reader, writer=None, *, expected=None):
     snapshot = reader.snapshot()
+    verify_migration_history(reader,snapshot)
     after, plan = prepare(old, new, *snapshot, validator=validate_pair, kind="geometry-v1")
     basis = after["basis"]
     need(basis == new.model["geometry_v1"]["origin"], "ORIGIN_MISMATCH")

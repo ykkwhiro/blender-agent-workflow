@@ -209,9 +209,20 @@ class Supersede(Repair):
             if mutation == "edit-after-finish":
                 row["at"] = "2040-01-01T00:00:00+00:00"
             self.old_commit(fake)
-            self.assertNotIn("supersede_on_tick", self.cmd("queue"))
-            self.assertEqual(self.cmd("tick")["job"]["event"],old)
+            if fake.get("durable_runtime_v1") and mutation in ("unrelated-head","edit-after-finish"):
+                # Durable owner/inspection receipt fences reject these
+                # changed same-seq completion bytes before exposing queue.
+                self.cmd("queue",fail="DURABLE_CALLBACK_RECEIPT")
+                self.cmd("tick",fail="DURABLE_CALLBACK_RECEIPT")
+            else:
+                self.assertNotIn("supersede_on_tick", self.cmd("queue"))
+                self.assertEqual(self.cmd("tick")["job"]["event"],old)
             (self.root/"db").write_bytes(data(db))
+            # These are deliberately separate fixture branches. A real
+            # long-lived producer correctly refuses their artificial rollback;
+            # start a fresh simulation session for the next independent case.
+            if getattr(self,"session",None):
+                self.session.close();self.session=None
 
         # Hold a second writer at the same revision, then race its stale CAS.
         script = """

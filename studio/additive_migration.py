@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from .api import data,need,sha,jsonfile
 from .dispatch import Queue
+from .durable import migration_config,migration_records,verify_migration_history
 from .issue_store import GitHub
 from .project import load
 from .inspection_flow import markers
@@ -16,7 +17,7 @@ from .quality import policy,check_reference
 from adapters.blender_blocks import TYPES
 
 BOARD_FIELDS={"version","project","seq","active","heads","pending","basis",
-              "transition","inspection_events","outbox_prefer_claim","protected","basis_updated_at"}
+              "transition","inspection_events","outbox_prefer_claim","protected","basis_updated_at","durable_runtime_v1","migration_origin_v1"}
 from adapters.legacy_curve_points import TYPE as LEGACY_CURVE_POINT
 NEW_TYPES=TYPES|{"object_transform","color",LEGACY_CURVE_POINT}
 
@@ -66,6 +67,7 @@ def validate_pair(old,new):
     need(new.worker_ids[:len(old.worker_ids)]==old.worker_ids,"WORKER_IDENTITIES_CHANGED")
     need(new.total_limit>=old.total_limit and new.ready_backlog>=old.ready_backlog,"CAPACITY_NOT_ADDITIVE")
     for k in ("capacity","worker_ids","total_limit","ready_backlog"):expected[k]=new.cfg[k]
+    migration_config(old,new,expected)
     need(data(expected)==data(new.cfg),"NON_ADDITIVE_CONFIG")
     return sorted(added)
 
@@ -144,6 +146,7 @@ def prepare(old,new,rev,board,issues):
     after=deepcopy(board)
     after.update(project=new.identity,seq=board["seq"]+1,transition=sha(data(["additive-v1",rev,new.identity,board["seq"]]))[:32])
     if "geometry_v1" in new.model:after["protected"]=new.model["geometry_v1"]["protected"]
+    history_hash=migration_records(board,after)
     target=checked(new,rev,after,issues)
     need(target.rows==source.rows and source.info==target.info and source.inspections==target.inspections
          and source.outbox_status==target.outbox_status,"MIGRATION_RECORD_MISMATCH")
@@ -156,7 +159,7 @@ def prepare(old,new,rev,board,issues):
               source_config=sha(data(old.cfg)),target_config=sha(data(new.cfg)),basis=board["basis"],
               heads_sha256=sha(data(board["heads"])),records_sha256=sha(data(source.rows)),
               pending_sha256=sha(data(board["pending"])),inspection_sha256=sha(data(source.inspections)),
-              source_board_sha256=sha(data(board)),issues_sha256=sha(data(issues)),discovery_sha256=sha(data(source.info)),
+              durable_history_sha256=history_hash,source_board_sha256=sha(data(board)),issues_sha256=sha(data(issues)),discovery_sha256=sha(data(source.info)),
               outbox=verified_outbox(source),capacity=new.capacity,worker_ids=new.worker_ids,
               total_limit=new.total_limit,ready_backlog=new.ready_backlog,added_resources=added,
               revalidate_ready=revalidate,board_sha256=sha(data(after)),receipts_verified=len(source.rows))
@@ -178,6 +181,7 @@ def target_probe(project,model,basis,added):
 def migrate(old,new,reader,writer=None,*,stopped=False,expected=None):
     if writer is not None:need(stopped and expected,"PAUSE_AND_PIN_REQUIRED")
     snap=reader.snapshot()
+    verify_migration_history(reader,snap)
     after,plan=prepare(old,new,*snap);basis=after["basis"]
     old_q=checked(old,*snap);reader.model.verify_source(reader.api,basis)
     # Every unprocessed inspection retains its original basis and identity.

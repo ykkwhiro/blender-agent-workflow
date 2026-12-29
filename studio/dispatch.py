@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from . import basis, controller, screening, inspection_flow
+from . import basis, controller, screening, inspection_flow, durable
 from .api import data, need, sha, unique
 from .intake import text
 from .issue_store import GitHub, encode, read_records
@@ -41,6 +41,7 @@ ACTIONS = [
     "repair-created",
     "migrate",
     "rollback",
+    *durable.ACTIONS,
 ]
 
 
@@ -210,6 +211,7 @@ class Queue:
         need(len(self.active_rows)==len(held)+sum(r["state"] in ("assigned","running") for r in self.inspections.values()),"INSPECTION_JOB_COLLISION")
         threads=[r["thread"] for r in self.active_rows.values() if r["state"]=="running"]
         need(len(threads)==len(set(threads)),"THREAD_BUSY")
+        durable.validate(self)
         self.reserved={}
         if project.component:
             for n,row in self.rows.items():
@@ -450,6 +452,7 @@ class Queue:
         for r in sorted(self.active_rows.values(), key=lambda a: a["seq"]):
             row = {k: r.get(k) for k in
                    ("job", "issue", "role", "thread", "state", "scope", "at", "event")}
+            if r["state"]=="assigned" and self.project.cfg.get("durable_endpoints_v1"):row["claim_seq"]=r["seq"];row["claim_receipt"]=durable.receipt(self,r)
             if r.get("quality_pending"):row["quality_pending"]=True
             row["input_changed"] = self.info[r["issue"]]["source"] != r["source"] if r["role"]!="inspection" else False
             row["blocked"] = self.info[r["issue"]]["blocked"] if r["role"]!="inspection" else None
@@ -485,6 +488,8 @@ class Queue:
         }
 
     def migrate(self, cmd, x):
+        if self.rev:durable.verify_migration_history(self.store,(self.rev,self.board,self.issues))
+        need(cmd != "rollback" or not durable.records(self), "DURABLE_RUNTIME_REQUIRES_V3")
         need(not self.research_only and self.project.v2_compatible, "MIGRATION_NOT_CONFIGURED")
         need(x.get("seq") == self.board["seq"] and not self.active and not self.missing,
              "MIGRATION_REQUIRES_DRAINED_STATE")
@@ -535,6 +540,7 @@ class Queue:
         b["transition"] = secrets.token_hex(16)
         n = r["issue"]
         r.update(event=event, seq=b["seq"], at=datetime.now(UTC).isoformat())
+        durable.on_transition(self,r,event,reply)
         body = encode(r, self.project)
         need(len(body) < 60000, "RECORD_TOO_LARGE")
         b["heads"][n] = sha(body.encode())
@@ -653,6 +659,8 @@ class Queue:
         raise ValueError("INELIGIBLE_WORKER")
 
     def handle(self, cmd, x):
+        if cmd in durable.ACTIONS:return durable.handle(self,cmd,x)
+        durable.guard(self,cmd,x)
         allowed_roles = None
         if "allowed_roles" in x:
             roles = x["allowed_roles"]
@@ -1068,6 +1076,117 @@ class Queue:
         return self.end(r, "ready", "finish")
 
 
+
+class PostCommitUnknown(ValueError):
+    def __init__(self,result):
+        super().__init__(result["error"]);self.result=result
+
+
+def verify_issue_readback(before,after,old_heads,board,owner):
+    """Exactly one expected owner receipt addition, or no Issue change.
+
+    This also covers non-machine owner constraint notes, source text and
+    comparison inputs that are mutable outside the Git state CAS.
+    """
+    need(set(before)==set(after),"POST_CAS_ISSUE_SET_CHANGED")
+    new_heads=board["heads"]
+    changed=[n for n in set(old_heads)|set(new_heads) if old_heads.get(n)!=new_heads.get(n)]
+    need(len(changed)<=1 and set(old_heads)<=set(new_heads),"POST_CAS_HEAD_CHANGE")
+    target=changed[0] if changed else None
+    pending=board.get("pending")
+    if target is not None:
+        need(pending and pending["issue"]==target and sha(pending["body"].encode())==new_heads[target],
+             "POST_CAS_EXPECTED_RECEIPT")
+    for n,original in before.items():
+        actual=after[n]
+        oldnotes={c["id"]:c for c in original["notes"]}
+        notes={c["id"]:c for c in actual["notes"]}
+        need(len(oldnotes)==len(original["notes"]) and len(notes)==len(actual["notes"])
+             and all(notes.get(k)==v for k,v in oldnotes.items()),"POST_CAS_OLD_NOTE_CHANGED")
+        added=set(notes)-set(oldnotes)
+        if n==target:
+            need(len(added)==1 and actual["comments"]==original["comments"]+1,"POST_CAS_EXPECTED_RECEIPT")
+            c=notes[next(iter(added))]
+            need(c.get("user",{}).get("login")==owner and c["body"]==pending["body"]
+                 and ("issue_url" not in c or c["issue_url"].endswith("/"+n)),"POST_CAS_EXPECTED_RECEIPT")
+            ignore={"notes","comments","updated_at"}
+        else:
+            need(not added and actual["comments"]==original["comments"],"POST_CAS_ISSUE_NOTES_CHANGED")
+            ignore={"notes"}
+        need(data({k:v for k,v in original.items() if k not in ignore})==
+             data({k:v for k,v in actual.items() if k not in ignore}),"POST_CAS_ISSUE_SOURCE_CHANGED")
+
+
+def verify_launch_pointers(queue,post,action,payload,out,prior):
+    """Revalidate exact launch/continuation inputs after the committed CAS.
+
+    Ordinary queue start already checks its input before committing. This
+    second check catches branch/file modification in the confirmation window.
+    Recovery/fail operations must remain possible even if that input is lost.
+    """
+    op=payload.get("operation") if action=="durable-callback" else action
+    if out.get("run") is True or (op=="extend" and out.get("grant")):
+        job_id=payload.get("job") or out.get("job_id")
+        r=post.active_rows.get(job_id)
+        need(r and r["state"]=="running" and prior and prior["role"]==r["role"],
+             "POST_CAS_LAUNCH_ROW")
+        pointer=r["basis"];role=r["role"];meta=role in ("research","screen")
+        post.model.verify_source(post.store.api,pointer,metadata_only=meta)
+        if post.basis!=pointer:
+            post.model.verify_source(post.store.api,post.basis,metadata_only=True)
+        if role=="review":
+            post.model.verify_source(post.store.api,r["candidate"],queue.basis,metadata_only=False)
+    elif out.get("advanced") is True:
+        # Independent promotion is also an acceptance of an immutable
+        # candidate, not permission to promote a pointer moved mid-CAS.
+        post.model.verify_source(post.store.api,queue.basis,metadata_only=True)
+        post.model.verify_source(post.store.api,post.basis,queue.basis,metadata_only=False)
+
+
+def verified_handle(queue,action,payload):
+    """Actual CLI/session only: never return a launch after stale readback.
+
+    The pure connector planner uses Queue.handle directly; its authenticated
+    bridge independently validates the new state and all owner receipts.
+    """
+    old_rev=queue.rev;old_seq=queue.board["seq"];store=queue.store
+    old_issues=deepcopy(queue.issues);old_heads=deepcopy(queue.board["heads"])
+    prior=deepcopy(queue.active_rows.get(payload.get("job")))
+    out=queue.handle(action,payload)
+    lifecycle={"start","finish","extend","fail","release","resume","durable-start",
+               "durable-observe","durable-callback","migrate","rollback"}
+    if action not in lifecycle or queue.board["seq"]==old_seq:return out
+    pre_stats=getattr(store,"_proof_stats",None)
+    pre_anchor=getattr(store,"_proof_candidate",None)
+    pre_cache=getattr(store,"_proof_cache",None)
+    from .history_cache import Anchor,ProofCache
+    post_rev=None
+    try:
+        post=Queue(store,research_only=queue.research_only);post_rev=post.rev
+        need(post.rev is not None and post.rev!=old_rev and data(post.board)==data(queue.board)
+             and not post.missing,"DURABLE_POST_CAS_READBACK")
+        verify_issue_readback(old_issues,post.issues,old_heads,post.board,queue.project.owner)
+        # The old-tip proof was already completed in this trusted process;
+        # use it temporarily and recheck all historical owner receipts.
+        if type(pre_cache) is ProofCache and type(pre_anchor) is Anchor:
+            temp=ProofCache();temp.anchor=pre_anchor;store._proof_cache=temp
+        durable.verify_migration_history(store,(post.rev,post.board,post.issues),
+                                        drained=False,expected_parent=old_rev)
+        verify_launch_pointers(queue,post,action,payload,out,prior)
+        post_stats=getattr(store,"_proof_stats",None)
+        if pre_stats and post_stats:
+            store._proof_stats=dict(pre_stats,post_mode=post_stats["mode"],
+                 post_visited=post_stats["visited"],post_history_reads=post_stats["history_reads"],
+                 total_history_reads=pre_stats["history_reads"]+post_stats["history_reads"])
+        store._post_verified=True
+        return out
+    except (ValueError,TypeError,KeyError,IndexError,OSError,AttributeError,RuntimeError,subprocess.TimeoutExpired) as e:
+        # The CAS may already be committed. Do not retry or allow the caller to
+        # act on a stale launch/grant/result. Explicit reconciliation is required.
+        raise PostCommitUnknown({"error":"POST_CAS_UNCERTAIN: "+str(e),"confirmed":False,
+              "unknown":True,"reconcile":True,"launch":False,"run":False,
+              "seq":out.get("seq"),"job_id":out.get("job_id"),"commit":post_rev}) from e
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=ACTIONS)
@@ -1084,22 +1203,24 @@ def main():
     need(a.allow_role is None or a.action in ("queue", "tick"), "ROLE_FILTER_ACTION")
     if a.action == "capabilities":
         return describe(load(a.config))
-    readonly = a.action in ("queue", "check")
+    readonly = a.action in ("queue", "check", "durable-status")
     need(readonly or a.live or a.action=="repair-created", "USE_QUEUE_FOR_READ_ONLY")
     x = (
         {}
-        if a.action in ("queue", "tick")
+        if a.action in ("queue", "tick", "durable-status")
         else json.load(sys.stdin, object_pairs_hook=unique)
     )
     need(type(x) == dict, "OBJECT_REQUIRED")
     if a.allow_role is not None: x = {"allowed_roles": a.allow_role}
-    return Queue(GitHub(a.live and not readonly, load(a.config)),
-                 research_only=a.research_only).handle(a.action, x)
+    return verified_handle(Queue(GitHub(a.live and not readonly, load(a.config)),
+                  research_only=a.research_only),a.action,x)
 
 
 if __name__ == "__main__":
     try:
         print(data(main()).decode())
+    except PostCommitUnknown as exc:
+        print(data(exc.result).decode());sys.exit(2)
     except (
         ValueError,
         TypeError,
