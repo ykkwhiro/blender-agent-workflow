@@ -16,8 +16,9 @@ def signature(specs, operations=None, dynamic=None):
     m = bpy.data.meshes[meshes.pop()]
     keys = typed.shape_chain(m)
     masks, vertices = {}, []
-    from adapters import blender_blocks as blocks
+    from adapters import blender_blocks as blocks, legacy_curve_points as legacy
     block_masks=[]
+    legacy_masks={}
     edits = {}
     if operations is not None:
         for op in operations:
@@ -31,6 +32,8 @@ def signature(specs, operations=None, dynamic=None):
             vertices.extend(ids)
         elif s['type'] == 'hair_point':
             masks.setdefault((s['data'], 'position'), []).extend(ids)
+        elif s['type'] == legacy.TYPE:
+            legacy_masks[k]=ids
         else:
             need(s['type'] == 'color' and s['data'] == m.name, 'UNGUARDED_DOMAIN')
             masks.setdefault((s['data'], s['attribute']), []).extend(ids)
@@ -53,6 +56,7 @@ def signature(specs, operations=None, dynamic=None):
     if any(s["type"] in blocks.TYPES for s in specs.values()):
         result.pop("materials");result.pop("images")
         result["datablocks"]=blocks.audit_blocks(block_masks)
+    if legacy_masks:result["legacy_curves"]=legacy.curve_signatures(specs,legacy_masks)
     return result
 
 

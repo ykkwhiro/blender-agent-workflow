@@ -2,15 +2,20 @@
 import bpy,sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from adapters import blender_blocks as blocks, blender_delta_runner as typed
+from adapters import blender_blocks as blocks, blender_delta_runner as typed, legacy_curve_points as legacy
 from studio.api import data,need,jsonfile
 req=jsonfile(sys.argv[sys.argv.index("--")+1])
 rigged=bool(bpy.data.armatures or bpy.data.actions)
 policy=req["dynamic"]
 # Dynamic/native typed transactions need the full immutable audit. An
 # unsupported rig or external asset is not newly declared usable here.
-if policy or any(s["type"] in blocks.TYPES for s in req["resources"].values()):
+if policy or any(s["type"] in blocks.TYPES|{legacy.TYPE} for s in req["resources"].values()):
     blocks.model_signature()
+if any(req["resources"][k]["type"]==legacy.TYPE for k in req["added"]):
+    # Do not enable a new Curve lane on a model whose additional Object or
+    # evaluated-mesh dependency proof cannot be constructed.
+    legacy.object_signatures()
+    legacy.mesh_dependency_state()
 checked={}
 for k in req["added"]:
     s=req["resources"][k];t=s["type"]

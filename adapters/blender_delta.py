@@ -9,8 +9,8 @@ from copy import deepcopy
 from studio.api import data, sha, digest, jsonfile, need
 from .delta_ranges import indices
 
-from . import blender_blocks as blocks
-TYPES={"mesh_vertex","shape_key","color","hair_point","object_location","object_transform"}|blocks.TYPES
+from . import blender_blocks as blocks, legacy_curve_points as legacy
+TYPES={"mesh_vertex","shape_key","color","hair_point","object_location","object_transform",legacy.TYPE}|blocks.TYPES
 
 def validate_config(project):
     m=project.model
@@ -25,7 +25,7 @@ def validate_config(project):
         mesh={k for k,s in resources.items() if s["type"]=="mesh_vertex"}
         need(mesh=={r+":xyz" for r in policy["regions"]} and
              all(project.scopes[r]==[r+":xyz"] for r in policy["regions"]) and
-             all(s["type"] in ("mesh_vertex","color","hair_point","material","image","hair_curves","object","object_location","object_transform") for s in resources.values()),
+             all(s["type"] in ("mesh_vertex","color","hair_point","material","image","hair_curves","object","object_location","object_transform",legacy.TYPE) for s in resources.values()),
              "GEOMETRY_RESOURCES")
         for k in mesh:
             s=resources[k]
@@ -47,6 +47,10 @@ def validate_config(project):
             required.add("dependencies")
             need(type(s["dependencies"]) is list and s["dependencies"]==sorted(set(s["dependencies"])),"OBJECT_DEPENDENCIES")
         if typ=="shape_key": required.add("key")
+        if typ==legacy.TYPE:
+            required.add("max_radius_change")
+            legacy.validate_spec(s)
+            need(sum(t["type"]==legacy.TYPE and t["data"]==s["data"] for t in resources.values())==1,"LEGACY_CURVE_SINGLE_SELECTOR")
         if typ=="color": required.add("attribute")
         if typ=="hair_point" and "identity" in s:
             required.add("identity")
@@ -67,6 +71,10 @@ def resource_locks(s):
     # blocks (safe conservative granularity). Mesh points share key closures.
     if typ in ("object_location","object_transform"):
         out={"data:object_transform:"+s["data"]}|{"block:"+x for x in s.get("dependencies",[])}
+    elif typ==legacy.TYPE:
+        # One exclusive Curve data lock; shared materials are immutable read
+        # guards checked at rebase, not falsely shared write locks.
+        out={"data:legacy_curve_point:"+s["data"]}|{"data:object_transform:"+n for n in s["users"]}
     elif typ in blocks.TYPES:
         out={"block:"+blocks.token(typ,s["data"])}|{"block:"+x for x in s["dependencies"]}|{"dependency:"+x for x in s["uv_groups"]}
         if typ=="hair_curves":out.add("data:hair_point:"+s["data"])
@@ -123,7 +131,7 @@ class Delta:
         self.model.verify_file(pointer)
         return guard
 
-    def _invoke(self,path,operations=None,output=None,*,capture=False,texts=False,block_extract=None,comparison_base=None):
+    def _invoke(self,path,operations=None,output=None,*,capture=False,texts=False,block_extract=None,legacy_extract=None,comparison_base=None):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             args={"action":"inspect" if operations is None else "apply","resources":self.resources,
@@ -132,6 +140,9 @@ class Delta:
             if block_extract is not None:
                 args["action"]="block_extract"
                 args.update(block_extract)
+            if legacy_extract is not None:
+                args["action"]="legacy_extract"
+                args.update(legacy_extract)
             policy=self.project.model.get("geometry_v1")
             if self.project.model.get("dynamic_v1"):args["dynamic_v1"]=self.project.model["dynamic_v1"]
             if policy:
@@ -181,6 +192,17 @@ class Delta:
              and digest(worker_file)==worker_sha,"WORKER_FILE_HASH")
         scopes=self.project.scopes_list(scope)
         allowed={k for sc in scopes for k in self.project.scopes[sc]}
+        curve={k for k in allowed if self.resources[k]["type"]==legacy.TYPE}
+        if curve:
+            need(curve==allowed,"MIXED_LEGACY_CURVE_EXTRACTION_UNSUPPORTED")
+            self.model.verify_file(base)
+            ops=self._invoke(self.model.path(base),legacy_extract={"worker":str(worker_file),"worker_sha256":worker_sha,"allowed":sorted(allowed)})
+            need(digest(worker_file)==worker_sha,"WORKER_FILE_CHANGED")
+            self.model.verify_file(base)
+            patch={"version":1,"base":base,"operations":ops}
+            self.validate(base,scope,patch)
+            return {"patch":patch,"known_projection_verified":True,"raw_blend_accepted":False,
+                    "warning":"Only existing Curve point positions and radii are reconstructed; exact outside-scope audit required."}
         atomic={k for k in allowed if self.resources[k]["type"] in blocks.TYPES}
         if atomic:
             need(atomic==allowed,"MIXED_BLOCK_TYPED_EXTRACTION_UNSUPPORTED")
@@ -251,7 +273,8 @@ class Delta:
             value=op["value"]
             need(type(value)==list and len(value)==len(old) and all(type(v) in (int,float) and math.isfinite(v) for v in value),"TYPE")
             need(value!=old,"NO_CHANGE")
-            need(max(abs(a-b) for a,b in zip(old,value))<=s["max_change"],"CHANGE_LIMIT")
+            if s["type"]==legacy.TYPE:legacy.validate_value(s,old,value)
+            else:need(max(abs(a-b) for a,b in zip(old,value))<=s["max_change"],"CHANGE_LIMIT")
             if s["type"]=="color": need(all(0<=x<=1 for x in value),"COLOR_BOUNDS")
             if s["type"]=="object_transform":
                 need(len(value)==10 and abs(math.sqrt(sum(x*x for x in value[3:7]))-1)<1e-5 and all(.0001<=x<=1000 for x in value[7:]),"OBJECT_TRANSFORM_BOUNDS")
@@ -262,6 +285,8 @@ class Delta:
                     rounded=struct.unpack("3f",struct.pack("3f",*value))
                     need(0 < math.dist(old,rounded)<=s["max_change"],"GEOMETRY_DISTANCE")
             changed.add(k)
+        curve=[k for k in changed if self.resources[k]["type"]==legacy.TYPE]
+        need(not curve or len(curve)==len(changed),"MIXED_LEGACY_CURVE_PATCH_UNSUPPORTED")
         atomic=[k for k in changed if self.resources[k]["type"] in blocks.TYPES]
         for i,k in enumerate(atomic):
             for other in atomic[:i]:
@@ -278,7 +303,7 @@ class Delta:
             if affected: need(old[k]==now[k],"REBASE_CONFLICT "+k)
         need(not Path(output).exists(),"OUTPUT_EXISTS")
         comparison=None
-        if any(self.resources[k]["type"]=="hair_curves" for k in changed) and latest!=base:
+        if any(self.resources[k]["type"] in ("hair_curves",legacy.TYPE) for k in changed) and latest!=base:
             self.model.verify_file(base);comparison={"file":str(self.model.path(base)),"sha256":base["model_sha256"]}
         out=self.run(latest,patch["operations"],output,comparison_base=comparison)
         if comparison:self.model.verify_file(base)

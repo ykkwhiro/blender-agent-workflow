@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).parent))
 from delta_ranges import indices
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from adapters import blender_blocks as blocks
+from adapters import blender_blocks as blocks, legacy_curve_points as legacy
 
 def need(x, message):
     if not x:
@@ -110,6 +110,8 @@ def item(spec):
         def setv(i,new):
             for k,v in zip(affected,new,strict=True): k.data[i].co=v
         return guard,len(d.vertices),get,setv,3
+    if typ==legacy.TYPE:
+        return legacy.item(spec)
     if typ=="hair_point":
         d=bpy.data.hair_curves.get(name)
         need(d is not None and d.library is None,"HAIR_CURVES_REQUIRED")
@@ -187,12 +189,18 @@ def apply(specs, delta):
             need(max(map(abs,diff))<=spec["max_change"],"CHANGE_LIMIT")
             v=[[p[j]+diff[j] for j in range(dim)] for p in old]
         else:
-            need(max(abs(a-b) for a,b in zip(old,desired))<=spec["max_change"],"CHANGE_LIMIT")
+            if spec["type"]==legacy.TYPE:legacy.validate_value(spec,old,desired)
+            else:need(max(abs(a-b) for a,b in zip(old,desired))<=spec["max_change"],"CHANGE_LIMIT")
             if spec["type"]=="color":
                 need(all(0<=x<=1 for x in desired),"COLOR_BOUNDS")
             v=desired
         setv(i,v)
         actual=get(i)
+        if spec["type"]==legacy.TYPE:
+            # RNA stores float32. An in-bound requested double can round
+            # outside the allowed displacement/radius or round to a no-op.
+            legacy.validate_value(spec,old,actual)
+            need(actual!=old,"LEGACY_CURVE_ROUNDED_NO_CHANGE")
         target=v
         def close(a,b):
             if isinstance(a,list): return len(a)==len(b) and all(close(x,y) for x,y in zip(a,b))
@@ -209,7 +217,7 @@ def apply(specs, delta):
             l=np.linalg.norm(n,axis=1); w=np.linalg.norm(q,axis=1)
             need(bool(np.all((l<1e-12)|((np.sum(n*q,axis=1)>0)&(w>.1*l)&(w<10*l)))),"FACE_FLIP_OR_AREA")
 
-def hair_rebase_vertices(comparison):
+def hair_rebase_vertices(comparison, include_object_transforms=False):
     """Check only actual coordinate deltas between old/latest mesh snapshots.
     A later native hair edit must not silently approach geometry changed while
     the worker was on the old basis. No attachment inference.
@@ -217,16 +225,19 @@ def hair_rebase_vertices(comparison):
     import numpy as np
     from adapters.mesh_text_runner import array
     def capture():
-        return {m.name:(hashval(mesh_guard(m)),[array(m.vertices)]+[array(k.data) for k in shape_chain(m)]) for m in bpy.data.meshes}
+        return {m.name:(hashval(mesh_guard(m)),[array(m.vertices)]+[array(k.data) for k in shape_chain(m)],
+                        sorted((o.name,[list(x) for x in o.matrix_basis],[list(x) for x in o.matrix_world]) for o in bpy.data.objects if o.data==m) if include_object_transforms else None) for m in bpy.data.meshes}
     latest=bpy.data.filepath;after=capture()
+    after_surface=legacy.mesh_dependency_state() if include_object_transforms else None
     need(hashlib.sha256(Path(comparison["file"]).read_bytes()).hexdigest()==comparison["sha256"],"COMPARISON_BASE_HASH")
     bpy.ops.wm.open_mainfile(filepath=comparison["file"],load_ui=False,use_scripts=False)
     before=capture()
+    before_surface=legacy.mesh_dependency_state() if include_object_transforms else None
     bpy.ops.wm.open_mainfile(filepath=latest,load_ui=False,use_scripts=False)
-    need(before.keys()==after.keys(),"HAIR_GEOMETRY_REBASE_CONFLICT")
+    need(before.keys()==after.keys() and before_surface==after_surface,"HAIR_GEOMETRY_REBASE_CONFLICT")
     changed={}
-    for name,(topo,xyz) in after.items():
-        prior,coords=before[name];need(prior==topo and len(coords)==len(xyz),"HAIR_GEOMETRY_REBASE_CONFLICT")
+    for name,(topo,xyz,transforms) in after.items():
+        prior,coords,old_transforms=before[name];need(prior==topo and len(coords)==len(xyz) and old_transforms==transforms,"HAIR_GEOMETRY_REBASE_CONFLICT")
         ids=np.flatnonzero(np.any(np.stack([a!=b for a,b in zip(coords,xyz)]),axis=(0,2)))
         if len(ids):
             edges=array(bpy.data.meshes[name].edges,"vertices",2,"i")
@@ -249,7 +260,7 @@ def main():
         targets=([args["resources"][op["resource"]]["type"] for op in args.get("operations",[])]
                  if args["action"]=="apply" else
                  [args["resources"][k]["type"] for k in args.get("allowed",[])])
-        if args["action"] in {"apply","block_extract"}:
+        if args["action"] in {"apply","block_extract","legacy_extract"}:
             need(targets and set(targets)=={"material"},"RIG_TYPED_MATERIAL_ONLY")
     policy = args.get("geometry_v1")
     if policy:
@@ -259,8 +270,29 @@ def main():
             policy["protected"] = guard.fingerprint(guard.signature(args["resources"],dynamic=args.get("dynamic_v1")))
         guard.verify(args["resources"], policy,args.get("dynamic_v1"))
     if args["action"]=="inspect" and bpy.data.texts:blocks.text_signature()
-    if args["action"]=="inspect" and any(s["type"] in blocks.TYPES for s in args["resources"].values()):blocks.model_signature()
+    if args["action"]=="inspect" and any(s["type"] in blocks.TYPES|{legacy.TYPE} for s in args["resources"].values()):blocks.model_signature()
     result=inspect(args["resources"])
+    if args["action"]=="legacy_extract":
+        need(args["allowed"] and all(args["resources"][k]["type"]==legacy.TYPE for k in args["allowed"]),"LEGACY_CURVE_SCOPE")
+        masks={k:indices(args["resources"][k]["indices"]) for k in args["allowed"]}
+        protected=legacy.masked_signature(args["resources"],masks)
+        worker=args["worker"]
+        need(hashlib.sha256(Path(worker).read_bytes()).hexdigest()==args["worker_sha256"],"WORKER_HASH")
+        bpy.ops.wm.open_mainfile(filepath=worker,load_ui=False,use_scripts=False)
+        need(not bpy.data.armatures and not bpy.data.actions and not bpy.data.libraries and not bpy.utils.blend_paths(absolute=False,packed=False,local=False),"LEGACY_CURVE_WORKER_DEPENDENCY")
+        need(legacy.masked_signature(args["resources"],masks)==protected,"LEGACY_CURVE_OUTSIDE_SCOPE_CHANGE")
+        edited=inspect(args["resources"])
+        patch=[]
+        for k,old in result.items():
+            now=edited[k]
+            if k not in masks:need(now==old,"LEGACY_CURVE_OUTSIDE_SCOPE_CHANGE");continue
+            need(now["guard"]==old["guard"],"LEGACY_CURVE_DEPENDENCY_CHANGED")
+            for i,v in old["values"].items():
+                q=now["values"][i]
+                if q!=v:patch.append({"resource":k,"index":int(i),"guard":old["guard"],"old":v,"value":q})
+        need(patch,"NO_LEGACY_CURVE_CHANGE")
+        Path(args["receipt"]).write_bytes(data({"state":patch}))
+        return
     if args["action"]=="block_extract":
         need(args["allowed"] and all(args["resources"][k]["type"] in blocks.TYPES for k in args["allowed"]),"BLOCK_SCOPE")
         ops=[{"resource":k,"index":0} for k in args["allowed"]]
@@ -282,7 +314,8 @@ def main():
             a,b=result[k],edited[k]
             # An image changes the guard of every declared material depending
             # on it, without modifying that material's actual native data.
-            if spec["type"] in blocks.TYPES and set(spec["dependencies"]).intersection(excluded):
+            if ((spec["type"] in blocks.TYPES and set(spec["dependencies"]).intersection(excluded)) or
+                (spec["type"]==legacy.TYPE and legacy.material_dependencies(spec).intersection(excluded))):
                 need(a["values"]==b["values"],"BLOCK_OUTSIDE_SCOPE_CHANGE")
             else:need(a==b,"BLOCK_OUTSIDE_SCOPE_CHANGE")
         patch=[]
@@ -300,9 +333,17 @@ def main():
         return
     if args["action"]=="apply":
         has_blocks=any(args["resources"][op["resource"]]["type"] in blocks.TYPES for op in args["operations"])
+        curve_masks={}
+        for op in args["operations"]:
+            k=op["resource"]
+            if args["resources"][k]["type"]==legacy.TYPE:curve_masks.setdefault(k,[]).append(op["index"])
+        if curve_masks:
+            need(all(args["resources"][op["resource"]]["type"]==legacy.TYPE for op in args["operations"]),"MIXED_LEGACY_CURVE_PATCH_UNSUPPORTED")
+            curve_immutable=legacy.masked_signature(args["resources"],curve_masks)
         hair_changed={}
         if args.get("comparison_base"):
-            hair_changed=hair_rebase_vertices(args["comparison_base"])
+            hair_changed=hair_rebase_vertices(args["comparison_base"], include_object_transforms=bool(curve_masks))
+            if curve_masks:need(not hair_changed,"HAIR_GEOMETRY_REBASE_CONFLICT legacy Curve near-mesh proof unavailable")
         if has_blocks:
             excluded=[blocks.token(args["resources"][op["resource"]]["type"],args["resources"][op["resource"]]["data"]) for op in args["operations"]]
             atomic_immutable=blocks.model_signature(excluded)
@@ -319,7 +360,7 @@ def main():
                 except ValueError as e:raise ValueError("HAIR_GEOMETRY_REBASE_CONFLICT") from e
         result=inspect(args["resources"])
         bpy.context.preferences.filepaths.save_version=0
-        if policy or has_blocks:
+        if policy or has_blocks or curve_masks:
             import tempfile, os
             dest = Path(args["output"]).resolve()
             with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
@@ -331,7 +372,16 @@ def main():
                          "UNEXPECTED_SAVED_CHANGE")
                 if has_blocks:
                     need(atomic_immutable==blocks.model_signature(excluded),"BLOCK_SAVED_OUTSIDE_SCOPE_CHANGE")
-                need(inspect(args["resources"]) == result, "SAVED_VALUES_CHANGED")
+                if curve_masks:
+                    need(curve_immutable==legacy.masked_signature(args["resources"],curve_masks),"LEGACY_CURVE_SAVED_OUTSIDE_SCOPE_CHANGE")
+                saved=inspect(args["resources"])
+                need(saved == result, "SAVED_VALUES_CHANGED")
+                if curve_masks:
+                    for op in args["operations"]:
+                        k,i=op["resource"],str(op["index"])
+                        actual=saved[k]["values"][i]
+                        legacy.validate_value(args["resources"][k],op["old"],actual)
+                        need(actual!=op["old"],"LEGACY_CURVE_ROUNDED_NO_CHANGE")
                 os.link(tmp, dest)
         else:
             bpy.ops.wm.save_as_mainfile(filepath=args["output"],compress=False,relative_remap=False)

@@ -123,3 +123,53 @@ lighting. Do not use test edits for artwork quality approval.
   guard, atomic payload, typed extraction, controlled replace, immutable
   audit, lock conflict and post-save proof. No requirement to represent hair,
   modifiers, rig, or UV as vertices.
+
+## Existing legacy Curve point transactions
+
+The `legacy_curve_point` type may be added with the drained same-ref
+additive migration. It is not the native hair Curves (`hair_curves`) adapter.
+A selector describes an existing, unique local legacy Curve and its single
+independent Object; flat indices are ordered by spline then control point.
+
+```json
+{
+  "type": "legacy_curve_point",
+  "data": "Fiber A",
+  "users": ["Fiber A Object"],
+  "groups": ["fiber-a"],
+  "indices": [1, 2, 3],
+  "max_change": 0.001,
+  "max_radius_change": 0.15
+}
+```
+
+A typed value is `[x, y, z, radius]` in Blender data coordinates;
+`max_change` bounds Euclidean position change and `max_radius_change`
+bounds the independent radius multiplier change. Reserve the entire Curve
+data and its Object transform; different Curve data may work in parallel
+with distinct groups, even when their fixed materials are shared. Shared
+material content and transitive dependencies are read guards: a curve patch
+rebased over changed material content is refused and must be refreshed.
+Actual material edits must use the native material transaction instead.
+
+This initial adapter deliberately supports only non-cyclic 3D POLY/NURBS
+with independent object/data ownership, no modifiers/rig/shape keys,
+bevel/taper objects, or material overrides. First control points and splines
+with ambiguous duplicate first-point coordinates are protected; other
+spline points may be selected. Topology, order, weight, tilt, material
+assignment, transforms and other settings are immutable. Automatic texture
+space bounds are derived from geometry; manual texture space stays protected.
+Use whole-model exclusive editing for unsupported configurations or root
+changes. Only existing coordinates/radii are reconstructed from a worker
+file, and the saved/reopened candidate is audited. A stale curve patch over
+changed mesh coordinates, transforms, modifiers/drivers, or evaluated mesh
+surface is conservatively refused. Actual Blender-stored float values are
+checked against displacement/radius limits both immediately after write and
+after reload; rounded no-ops are refused. Legacy transactions additionally
+audit all existing Object RNA (including display color, ID properties and
+transform channels) outside the writable Curve values. Geometry,
+appearance and collision acceptance still require the normal model quality
+review. Mixed legacy/nonlegacy patches in a single transaction are not
+supported; keep independent edits separate or use whole-model editing.
+
+Run `python tests/legacy_curve_points_test.py` with Blender 4.3.2.

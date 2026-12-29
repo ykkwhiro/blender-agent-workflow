@@ -57,6 +57,20 @@ def describe(project):
                 limits="Existing local material, single packed FILE image, unattached/anchor-preserving Curves, or independent EMPTY/simple MESH object. Shared dependencies immutable; unknown attachments, new linked assets, animated/rigged objects and mixed block/point patches require whole fallback.",
                 post_save_audit=True)
             out["capabilities"]["parallel_model_edit"]["limits"] += " Native material/image/hair Curves blocks additionally available when configured; shared dependencies/UV are mutually exclusive."
+        legacy={k:s for k,s in project.model["resources"].items() if s["type"]=="legacy_curve_point"}
+        if legacy:
+            out["capabilities"]["legacy_curve_point"]=dict(
+                status="available",entry="studio.delta_cli extract / proposal / preview; worker finish / review claim",
+                type="legacy_curve_point",
+                scopes=sorted(k for k,keys in project.scopes.items() if set(keys).intersection(legacy)),
+                resources={k:dict(data=s["data"],users=s["users"],indices=s["indices"],max_change=s["max_change"],
+                                  max_radius_change=s["max_radius_change"]) for k,s in sorted(legacy.items())},
+                locks="whole existing Curve data and its single Object transform; material content is a read guard",
+                limits="Non-cyclic 3D NURBS/POLY, existing point xyz and radius only. Root and ambiguous-root splines fixed; topology/settings/weight/tilt/materials/shape keys fixed. Actual Blender float values checked after write and reload. Mesh modifier/driver/evaluated-surface changes reject stale rebase.",
+                fallback="whole_blend exclusive for unsupported geometry, root changes, or mixed transactions; hold if exclusive lane is not configured",
+                post_save_audit=True)
+            out["capabilities"]["parallel_model_edit"]["limits"] += " Existing legacy Curve xyz/radius edits are available when configured; independent Curve data may use disjoint reservations."
+            out["installation"]["verify"].append("python tests/legacy_curve_points_test.py")
         if project.model.get("dynamic_v1"):
             out["capabilities"]["dynamic_vertices"]={"status":"available","entry":"research finish vertex_request / studio.delta_cli dynamic-prepare / proposal / preview","types":["mesh_vertex","shape_key"]+(["color"] if project.model["dynamic_v1"].get("allow_color") else []),"locks":"edited IDs plus finite adjacency halo; all relative key closures share mesh-point locks","fallback":"hold or exclusive whole_blend when attachment relationship is not safely excluded"}
     if project.hybrid:

@@ -17,7 +17,8 @@ from adapters.blender_blocks import TYPES
 
 BOARD_FIELDS={"version","project","seq","active","heads","pending","basis",
               "transition","inspection_events","outbox_prefer_claim","protected","basis_updated_at"}
-NEW_TYPES=TYPES|{"object_transform","color"}
+from adapters.legacy_curve_points import TYPE as LEGACY_CURVE_POINT
+NEW_TYPES=TYPES|{"object_transform","color",LEGACY_CURVE_POINT}
 
 def validate_pair(old,new):
     need(new.component and old.identity!=new.identity,"ADDITIVE_IDENTITY_FENCE")

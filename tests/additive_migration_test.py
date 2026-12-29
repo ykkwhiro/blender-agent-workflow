@@ -92,6 +92,35 @@ bpy.ops.wm.save_as_mainfile(filepath=str(Path(bpy.data.filepath).parent/'mat-wor
         self.assertEqual(set(stored)-old_issues,{next_issue})
         self.assertEqual(sum(mark in stored[next_issue]["body"] for mark in waiting),1)
         print("PASS additive color/dynamic/worker migration, retained publishing/outbox and ready issue, old writer fenced")
+    def test_legacy_curve_additive_same_ref(self):
+        # Seed two independently owned legacy curves before any queue activity.
+        script=self.root/"legacy-fixture.py"
+        script.write_text("""import bpy
+for name in ("Fiber A","Fiber B"):
+ c=bpy.data.curves.new(name,"CURVE");c.dimensions="3D"
+ s=c.splines.new("NURBS");s.points.add(2);s.order_u=3;s.use_endpoint_u=True
+ for i,p in enumerate(s.points):p.co=(0,i*.1,1,1)
+ o=bpy.data.objects.new(name+" Object",c);bpy.context.collection.objects.link(o)
+bpy.context.preferences.filepaths.save_version=0
+bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath)
+""")
+        seed=self.root/"seed.blend"
+        subprocess.run(["blender","-b","-t","1","--disable-autoexec",str(seed),"--python-exit-code","2","-P",str(script)],check=True,capture_output=True)
+        c=jsonfile(self.config);c["model"]["seed"]["model_sha256"]=digest(seed)
+        self.config.write_bytes(data(c));self.project=Project(c);self.base=c["model"]["seed"]
+        self.initial_findings(2);first=self.publish_one()
+        source=self.config;before=self.cmd("queue")
+        c=deepcopy(self.project.cfg)
+        for k,name in [("fiber-a","Fiber A"),("fiber-b","Fiber B")]:
+            c["model"]["resources"][k]=dict(type="legacy_curve_point",data=name,users=[name+" Object"],groups=[k],indices=[1,2],max_change=.01,max_radius_change=.1)
+            c["scopes"][k]=[k]
+        target=self.root/"legacy-new.json";target.write_bytes(data(c))
+        plan,receipt=self.switch(source,target)
+        self.assertEqual(plan["added_resources"],["fiber-a","fiber-b"])
+        self.assertTrue(receipt["receipt_verified"])
+        after=self.cmd("queue")
+        for k in ("records","inspection_events","outbox","basis"):self.assertEqual(before[k],after[k])
+        print("PASS same-ref additive legacy Curve migration preserved active basis, existing records and publishing outbox; old config fenced")
     def test_negative_fences(self):
         self.initial_findings(2);first=self.publish_one()
         s=self.project;_,t=self.target(s);snap=self.snapshot()
