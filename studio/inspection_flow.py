@@ -103,8 +103,13 @@ def next_event(q):
 
 def publication_state(q):
     """Unconfirmed generated tickets are not claimable or comparison targets."""
-    hidden=set();waiting=posting=created=unregistered=0;hard_block=False
+    hidden=set();waiting=posting=created=unregistered=completed_unregistered=0;hard_block=False
     for r in q.inspections.values():
+        if r["state"]=="complete":
+            for f in r["findings"]:
+                if f.get("state")=="created" and f.get("issue") not in q.board["heads"]:
+                    completed_unregistered+=1;hidden.add(f.get("issue"))
+            continue
         if r["state"]!="publishing":continue
         for f in r["findings"]:
             state=f["state"]
@@ -122,7 +127,7 @@ def publication_state(q):
                 hard_block=hard_block or len(hits)!=1 or any(i.get("title")!=f.get("title") or i.get("body")!=f.get("body") or i.get("user",{}).get("login")!=q.project.owner for _,i in hits)
     # A committed claim never becomes newly hidden; preserve existing head.
     return hidden,{"publishing":sum(r["state"]=="publishing" for r in q.inspections.values()),"waiting":waiting,"posting":posting,"created":created,"unregistered":unregistered,
-                   "hard_block":hard_block or posting>1,"prefer_claim":bool(q.board.get("outbox_prefer_claim"))}
+                   "completed_unregistered":completed_unregistered,"hard_block":hard_block or posting>1,"prefer_claim":bool(q.board.get("outbox_prefer_claim"))}
 
 def register(q,r,f,n,i,*,previously_created=False):
     """Commit the owner Issue receipt and its formal discovery head together.

@@ -105,6 +105,25 @@ class GitHub:
         need(board["version"] in (2, 3), "BAD_BOARD")
         return rev, board
 
+    def state_history(self, revision):
+        """Read exact unmerged state chain; never accept caller proof."""
+        import re
+        seen=set()
+        while revision is not None:
+            need(type(revision) is str and re.fullmatch("[a-f0-9]{40}",revision)
+                 and revision not in seen,"REPAIR_HISTORY_REF")
+            seen.add(revision)
+            commit=self.api("git/commits/"+revision)
+            need(commit["sha"]==revision and type(commit["parents"]) is list
+                 and len(commit["parents"])<=1,"REPAIR_HISTORY_COMMIT")
+            parent=commit["parents"][0]["sha"] if commit["parents"] else None
+            need(not commit["parents"] or type(parent) is str and re.fullmatch("[a-f0-9]{40}",parent),
+                 "REPAIR_HISTORY_PARENT")
+            blob=self.api(f"contents/{FILE}?ref={revision}")
+            board=json.loads(base64.b64decode(blob["content"]),object_pairs_hook=unique)
+            yield revision,board,parent
+            revision=parent
+
     def snapshot(self):
         rev, board = self.board()
         issues = {

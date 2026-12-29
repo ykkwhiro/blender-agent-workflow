@@ -27,7 +27,7 @@ with (root/"lock").open("a") as lock:
         if path.startswith("git/matching-refs/"):
             reply([{"ref":ref,"object":{"sha":db["refs"][ref]}}] if ref in db["refs"] else [])
         if path.startswith("git/commits/"):
-            c=db["commits"][path.split("/")[-1]]; reply({"tree":{"sha":c["tree"]}})
+            c=db["commits"][path.split("/")[-1]]; reply({"sha":path.split("/")[-1],"tree":{"sha":c["tree"]},"parents":[{"sha":p} for p in c["parents"]]})
         if path.startswith("contents/queue.json?ref="):
             c=db["commits"][path.split("=")[1]]; raw=db["trees"][c["tree"]]["tree"][0]["content"]
             reply({"content":base64.b64encode(raw.encode()).decode()})

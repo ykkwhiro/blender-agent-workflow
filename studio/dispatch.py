@@ -36,6 +36,7 @@ ACTIONS = [
     "release",
     "retry",
     "repair",
+    "repair-created",
     "migrate",
     "rollback",
 ]
@@ -280,7 +281,7 @@ class Queue:
         self.ready_count = sum(o["role"] == "worker" for o in self.options)
         self.eligible = admit(project, self.options, self.active_rows.values(),
                               self.ready_count, role="research" if research_only else None)
-        if self.outbox_status.get("hard_block"):self.eligible=[]
+        if self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered"):self.eligible=[]
         elif self.outbox_status.get("publishing") and self.board.get("outbox_prefer_claim"):
             # One pipeline admission after each receipt. Keep priority ranking
             # within a role, but fill an available edit/review lane before
@@ -459,9 +460,9 @@ class Queue:
             "launch": False, "run": False,
             "active": jobs[0] if len(jobs) == 1 else None,
             "active_jobs": jobs,
-            "status": "needs_repair" if self.missing or self.outbox_status.get("hard_block") else "migration_required" if self.legacy
+            "status": "needs_repair" if self.missing or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered") else "migration_required" if self.legacy
                       else "available" if self.eligible else "busy" if jobs else "idle",
-            "next": None if self.legacy or self.missing or self.outbox_status.get("hard_block") or not self.eligible else self.eligible[0],
+            "next": None if self.legacy or self.missing or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered") or not self.eligible else self.eligible[0],
             "queue": self.options,
             **({"inspection_events":list(self.inspections.values()),"outbox":self.outbox_status} if self.project.workflow else {}),
             "blocked": self.blocked,
@@ -594,6 +595,9 @@ class Queue:
             return out
         if cmd in ("migrate", "rollback"):
             return self.migrate(cmd, x)
+        if cmd == "repair-created":
+            from .receipt_repair import repair
+            return repair(self,x)
         if cmd == "repair":
             need(self.missing and x["seq"] == self.board["seq"], "NO_MATCHING_PENDING_EVENT")
             if self.research_only:
@@ -617,6 +621,7 @@ class Queue:
             if x.get("job") in self.active_rows and self.active_rows[x["job"]]["role"]=="inspection":
                 return inspection_flow.callback(self,self.active_rows[x["job"]],cmd,x)
             if cmd=="tick":
+                if self.outbox_status.get("completed_unregistered"):return self.status()
                 pending=inspection_flow.next_event(self)
                 # An uncertain external POST always takes precedence; after a
                 # verified Issue, admit one available normal role before making
@@ -971,7 +976,7 @@ def main():
     if a.action == "capabilities":
         return describe(load(a.config))
     readonly = a.action in ("queue", "check")
-    need(readonly or a.live, "USE_QUEUE_FOR_READ_ONLY")
+    need(readonly or a.live or a.action=="repair-created", "USE_QUEUE_FOR_READ_ONLY")
     x = (
         {}
         if a.action in ("queue", "tick")
