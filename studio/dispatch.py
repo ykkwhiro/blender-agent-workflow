@@ -279,6 +279,15 @@ class Queue:
                 -int(o["issue"]) if o["issue"].isdigit() else 0,
             )
         )
+        # Reverse only the newest-first screen slots within each priority.
+        # A research or worker slot interleaved with them keeps its rank.
+        screens = {}
+        for option in self.options:
+            if option["role"] == "screen":
+                screens.setdefault(option["priority"], []).append(option)
+        for index, option in enumerate(self.options):
+            if option["role"] == "screen":
+                self.options[index] = screens[option["priority"]].pop()
         self.ready_count = sum(o["role"] == "worker" for o in self.options)
         self.eligible = admit(project, self.options, self.active_rows.values(),
                               self.ready_count, role="research" if research_only else None)
