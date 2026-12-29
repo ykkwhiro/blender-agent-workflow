@@ -130,6 +130,14 @@ def describe(project):
         "trusted_producer_session":"python -m studio.producer_session --config PRIVATE --live",
         "history_proof":"full first-parent or process-local verified immutable anchor with live owner receipt/source ref recheck",
         "actual_execution":"fresh host-attested observations only; not queue claims"}
+    out["capabilities"]["completion_chain"]={
+        "status":"available","entry":"studio.producer_session JSONL complete-and-dispatch",
+        "requires":["sole trusted live producer","actual host terminal evidence","existing structured callback","explicit dispatch policy"],
+        "durable_next":"one verified one-shot intent; host delivers once",
+        "native_next":"verified claim only; explicit existing start required",
+        "never_retries_uncertain":True,"launches_provider":False,"final_adoption":False,
+        "connector_planner":"existing single-transition research-only contract; no implicit chain support"}
+    out["installation"]["verify"].append("python tests/completion_session_test.py")
     out["installation"]["verify"].extend(["python tests/durable_cli_test.py","python tests/durable_session_test.py","python tests/durable_origin_test.py","node tests/connector_control_test.js"])
     out["capabilities"]["human_review_ui"]={"status":"available","entry":"launcher.review_viewer","read_only":True,"requires":["local private viewer access","fresh queue/monitor and evidence snapshots"]}
     out["capabilities"]["doctor"]={"status":"available","entry":"studio.doctor","launches_llm":False}

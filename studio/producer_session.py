@@ -54,13 +54,8 @@ class ProducerSession:
             need(counter>seq,"DURABLE_SEEN_TIP_FORK")
             expected=parent;counter-=1
         raise ValueError("DURABLE_SEEN_TIP_FORK")
-    def execute(self,command):
-        need(type(command) is dict and set(command)=={"action","payload"}
-             and command["action"] in ACTIONS and type(command["payload"]) is dict,"SESSION_COMMAND")
-        action=command["action"];payload=command["payload"];project=load(self.config)
-        if action=="capabilities":return describe(project)
-        readonly=action in ("queue","check","durable-status")
-        need(readonly or self.live or action=="repair-created","USE_QUEUE_FOR_READ_ONLY")
+    def _open(self,readonly):
+        project=load(self.config)
         store=SessionGitHub(self.live and not readonly,project,self._cache)
         queue=Queue(store,research_only=self.research_only)
         known=self._cache.anchor
@@ -68,10 +63,19 @@ class ProducerSession:
         need(queue.rev is not None or not (refkey in self._seen_tips or (known and (not known.intact() or
              known.key[:2]==refkey))),"DURABLE_HISTORY_ANCHOR_REF_MISSING")
         self._check_seen(queue,refkey)
+        return project,store,queue,refkey
+    def _one(self,action,payload,*,expected=None,confirm_claim=False,precheck=None):
+        readonly=action in ("queue","check","durable-status")
+        need(readonly or self.live or action=="repair-created","USE_QUEUE_FOR_READ_ONLY")
+        project,store,queue,refkey=self._open(readonly)
+        if expected is not None:
+            need((project.identity,queue.rev,queue.board["seq"],sha(data(queue.board)),sha(data(project.cfg)))==expected,
+                 "COMPLETION_SNAPSHOT_CHANGED")
+        if precheck is not None:precheck(queue)
         # Record the verified read even if the subsequent action is readonly;
         # do not promote a proof anchor without a confirmed CAS/readback.
         original_tip=(queue.rev,queue.board["seq"],sha(data(queue.board))) if queue.rev else None
-        try:out=verified_handle(queue,action,payload)
+        try:out=verified_handle(queue,action,payload,confirm_claim=confirm_claim)
         except BaseException:
             # An acknowledged commit is a known tip even when final receipt
             # verification failed; refusing later rollback does not authorize it.
@@ -85,6 +89,30 @@ class ProducerSession:
             self._cache.anchor=store._proof_candidate
         if store._proof_stats:out["history_proof"]=store._proof_stats
         return out
+    def snapshot(self,expected=None):
+        # A chain always proves the complete current history before reusing a
+        # snapshot. No caller-supplied board, cache, chosen Issue or next job.
+        from . import durable
+        project,store,q,key=self._open(True)
+        tip=(project.identity,q.rev,q.board["seq"],sha(data(q.board)),sha(data(project.cfg)))
+        if expected is not None:need(tip==expected,"COMPLETION_SNAPSHOT_CHANGED")
+        need(not q.legacy and not q.missing,"COMPLETION_QUEUE_UNCONFIRMED")
+        if q.rev:durable.verify_migration_history(store,(q.rev,q.board,q.issues),drained=False)
+        if q.rev:self._seen_tips[key]=tip[1:4]
+        return q,tip
+    def last_tip(self,project):
+        key=(project.repository,project.state_ref)
+        tip=self._seen_tips.get(key)
+        need(tip is not None,"COMPLETION_NO_CONFIRMED_TIP")
+        return (project.identity,*tip,sha(data(project.cfg)))
+    def execute(self,command):
+        from .completion import ACTIONS as COMPLETION_ACTIONS,execute
+        need(type(command) is dict and set(command)=={"action","payload"}
+             and command["action"] in [*ACTIONS,*COMPLETION_ACTIONS] and type(command["payload"]) is dict,"SESSION_COMMAND")
+        action=command["action"];payload=command["payload"]
+        if action=="capabilities":return describe(load(self.config))
+        if action in COMPLETION_ACTIONS:return execute(self,action,payload)
+        return self._one(action,payload)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--config",required=True)

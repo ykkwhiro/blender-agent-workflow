@@ -1167,7 +1167,7 @@ def verify_launch_pointers(queue,post,action,payload,out,prior):
         post.model.verify_source(post.store.api,post.basis,queue.basis,metadata_only=False)
 
 
-def verified_handle(queue,action,payload):
+def verified_handle(queue,action,payload,*,confirm_claim=False):
     """Actual CLI/session only: never return a launch after stale readback.
 
     The pure connector planner uses Queue.handle directly; its authenticated
@@ -1176,10 +1176,14 @@ def verified_handle(queue,action,payload):
     old_rev=queue.rev;old_seq=queue.board["seq"];store=queue.store
     old_issues=deepcopy(queue.issues);old_heads=deepcopy(queue.board["heads"])
     prior=deepcopy(queue.active_rows.get(payload.get("job")))
+    if confirm_claim:
+        need(action=="tick","COMPLETION_CLAIM_ACTION")
+        if queue.rev:durable.verify_migration_history(store,(queue.rev,queue.board,queue.issues),drained=False)
     out=queue.handle(action,payload)
     lifecycle={"start","finish","extend","fail","release","resume","durable-start",
                "durable-observe","durable-callback","migrate","rollback"}
-    if action not in lifecycle or queue.board["seq"]==old_seq:return out
+    claimed=confirm_claim and action=="tick" and bool(out.get("launch") or out.get("quality_pending"))
+    if (action not in lifecycle and not claimed) or queue.board["seq"]==old_seq:return out
     pre_stats=getattr(store,"_proof_stats",None)
     pre_anchor=getattr(store,"_proof_candidate",None)
     pre_cache=getattr(store,"_proof_cache",None)
@@ -1197,6 +1201,11 @@ def verified_handle(queue,action,payload):
         durable.verify_migration_history(store,(post.rev,post.board,post.issues),
                                         drained=False,expected_parent=old_rev)
         verify_launch_pointers(queue,post,action,payload,out,prior)
+        if claimed:
+            row=post.active_rows.get(out.get("job_id"))
+            need(row and row["state"]=="assigned" and row["seq"]==out.get("seq"),"COMPLETION_CLAIM_READBACK")
+            post.model.verify_source(post.store.api,row["basis"],metadata_only=row["role"] in ("research","screen"))
+            if row["role"]=="review":post.model.verify_source(post.store.api,row["candidate"],post.basis,metadata_only=False)
         post_stats=getattr(store,"_proof_stats",None)
         if pre_stats and post_stats:
             store._proof_stats=dict(pre_stats,post_mode=post_stats["mode"],

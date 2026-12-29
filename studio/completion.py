@@ -1,0 +1,166 @@
+"""Bounded, synchronous completion orchestration over the existing CAS writer.
+
+Trusted host supplies actual terminal evidence and the worker's structured
+output. No provider calls, new ledger, final adoption, or implicit retries.
+"""
+from datetime import datetime
+import subprocess
+from .api import data, need, sha
+from . import durable
+from .dispatch import PostCommitUnknown
+
+ACTIONS=("complete-and-dispatch","native-completion-contract")
+NATIVE_FIELDS={"project","job","thread","role","row_seq","row_receipt"}
+NATIVE_TERMINAL=NATIVE_FIELDS|{"turn","outcome","provider_evidence","provider_receipt","observed_at","operation","payload"}
+DURABLE_KEYS={"project","actor","job","attempt","endpoint","start_receipt"}
+OBS_FIELDS=DURABLE_KEYS|{"state","turn","outcome","provider_evidence","provider_receipt","observed_at"}
+CB_FIELDS=DURABLE_KEYS|{"turn","provider_receipt","operation","payload"}
+ERRORS=(ValueError,TypeError,KeyError,IndexError,OSError,AttributeError,RuntimeError,subprocess.TimeoutExpired)
+
+
+def native_contract(q,job):
+    row=q.active_rows.get(job)
+    need(row and row["state"]=="running" and not durable.row_for_job(q,job),"NATIVE_RUNNING_REQUIRED")
+    return {"project":q.project.identity,"job":job,"thread":row["thread"],"role":row["role"],
+            "row_seq":row["seq"],"row_receipt":durable.receipt(q,row)}
+
+
+def native_receipt(x):
+    # The host, not the worker, attests the actual native provider turn and
+    # callback bytes. Binding does NOT authenticate provider evidence itself.
+    return sha(data({"kind":"native-completion-v1",**{k:x[k] for k in NATIVE_FIELDS|{
+        "turn","outcome","provider_evidence","observed_at","operation","payload"}}}))
+
+
+def policy(p,q):
+    need(type(p) is dict and set(p)=={"durable_actors","native_roles","max_steps","allow_review_pass"},"COMPLETION_POLICY_FIELDS")
+    actors=p["durable_actors"];roles=p["native_roles"];cfg=durable.endpoints(q.project)
+    need(type(actors) is list and all(type(a) is str and a in cfg for a in actors)
+         and len(actors)==len(set(actors)),"COMPLETION_DURABLE_ACTORS")
+    need(type(roles) is list and all(type(r) is str and r in q.project.roles for r in roles)
+         and len(roles)==len(set(roles)),"COMPLETION_NATIVE_ROLES")
+    need(type(p["max_steps"]) is int and 0<=p["max_steps"]<=8 and type(p["allow_review_pass"]) is bool,"COMPLETION_POLICY")
+    return p
+
+
+def payload_check(operation,payload,role,p):
+    need(operation in ("finish","fail") and type(payload) is dict and not ({"job","thread"}&set(payload)),"COMPLETION_CALLBACK_FIELDS")
+    if role=="review" and operation=="finish" and payload.get("verdict")=="pass":
+        need(p["allow_review_pass"],"COMPLETION_REVIEW_PASS_REQUIRES_OPERATOR_POLICY")
+
+
+def durable_validate(q,o,c,p):
+    need(type(o) is dict and set(o)==OBS_FIELDS and type(c) is dict and set(c)==CB_FIELDS,"COMPLETION_DURABLE_FIELDS")
+    need(all(o[k]==c[k] for k in DURABLE_KEYS|{"turn","provider_receipt"}),"COMPLETION_CALLBACK_BINDING")
+    row=durable.match(q,o)
+    need(o["project"]==q.project.identity,"COMPLETION_PROJECT")
+    need(o["state"] in ("terminal","not_delivered"),"COMPLETION_TERMINAL_REQUIRED")
+    payload_check(c["operation"],c["payload"],row["role"],p)
+    need(c["operation"]!="finish" or (o["state"],o["outcome"])==("terminal","completed"),"COMPLETION_TERMINAL_REQUIRED")
+    return row
+
+
+def native_validate(q,x,p):
+    need(type(x) is dict and set(x)==NATIVE_TERMINAL,"COMPLETION_NATIVE_FIELDS")
+    expected=native_contract(q,x["job"])
+    need(all(x[k]==v for k,v in expected.items()),"COMPLETION_NATIVE_STALE")
+    row=q.active_rows[x["job"]]
+    need(durable.ident(x["turn"]) and x["outcome"] in ("completed","failed","cancelled")
+         and durable.digest(x["provider_evidence"]) and x["provider_receipt"]==native_receipt(x),"COMPLETION_NATIVE_EVIDENCE")
+    durable.observed_time(x["observed_at"])
+    need(datetime.fromisoformat(x["observed_at"])>=datetime.fromisoformat(row["at"]),"COMPLETION_NATIVE_BEFORE_ROW")
+    payload_check(x["operation"],x["payload"],row["role"],p)
+    need(x["operation"]!="finish" or x["outcome"]=="completed","COMPLETION_TERMINAL_REQUIRED")
+    return row
+
+
+def safe_result(x):
+    # Intermediate claim/start proposals must never expose a launch flag or
+    # a provider-consumable envelope. Only the final verified start may.
+    return {k:v for k,v in x.items() if k not in ("launch","run","durable_launch","job","grant")}|{"launch":False,"run":False}
+
+
+def execute(session,action,x):
+    if action=="native-completion-contract":
+        need(set(x)=={"project","job"},"COMPLETION_CONTRACT_FIELDS")
+        q,_=session.snapshot();need(x["project"]==q.project.identity,"COMPLETION_PROJECT")
+        return {"native_contract":native_contract(q,x["job"]),"launch":False,"run":False}
+    need(session.live and not session.research_only,"COMPLETION_REQUIRES_LIVE_PRODUCER")
+    kind=x.get("kind");need(kind in ("durable","native") and set(x)==({"kind","dispatch","observation","callback"} if kind=="durable" else {"kind","dispatch","terminal"}),"COMPLETION_FIELDS")
+    q,tip=session.snapshot();project=q.project;p=policy(x["dispatch"],q)
+    # Reject stale/duplicate attempts before any write. The old completed
+    # callback is not replayed and its next start is never returned again.
+    if kind=="durable":
+        o=x["observation"];c=x["callback"];durable_validate(q,o,c,p)
+    else:
+        t=x["terminal"];native_validate(q,t,p)
+    out={"project":project.identity,"completion_confirmed":False,"launch":False,"run":False,"steps":[]}
+    phase="observation" if kind=="durable" else "callback"
+    def step(action,payload,**kw):
+        nonlocal tip
+        r=session._one(action,payload,expected=tip,**kw)
+        tip=session.last_tip(project)
+        out["steps"].append({"action":action,"result":safe_result(r)})
+        return r
+    def stop(reason,**kw):
+        return out|{"phase":phase,"reason":reason}|kw
+    try:
+        if kind=="durable":
+            step("durable-observe",o)
+            phase="callback"
+            done=step("durable-callback",c,precheck=lambda q:durable_validate(q,o,c,p))
+        else:
+            done=step(t["operation"],t["payload"]|{"job":t["job"],"thread":t["thread"]},
+                      precheck=lambda q:native_validate(q,t,p))
+        need(done.get("poll") is True and done.get("run") is False and done.get("launch") is False,"COMPLETION_CALLBACK_NOT_TERMINAL")
+        out.update(completion_confirmed=True,completion=safe_result(done))
+        phase="dispatch"
+        for _ in range(p["max_steps"]):
+            q,tip=session.snapshot(expected=tip)
+            status=q.status();ds=durable.status(q);next_=status["next"]
+            if status["status"] in ("needs_repair","migration_required"):
+                return stop("queue_requires_reconciliation",reconcile=True)
+            endpoint=next((r for r in sorted(ds["endpoints"],key=lambda r:r["actor"])
+                           if next_ and r["role"]==next_["role"] and r["available"] and r["actor"] in p["durable_actors"]),None)
+            pending=q.outbox_status.get("publishing") and (q.outbox_status.get("posting") or not q.eligible or not q.board.get("outbox_prefer_claim"))
+            if not pending and not next_:return stop("no_eligible_work")
+            if not pending and not endpoint and next_["role"] not in p["native_roles"]:return stop("next_role_has_no_authorized_endpoint",next_role=next_["role"])
+            phase="claim" if not pending else "outbox"
+            def verify_choice(current):
+                # Issue comments/titles can change without a state-ref CAS.
+                # Re-evaluate exact scheduler and publication input before
+                # making any new reservation. An unexpected role is not claimed.
+                need(data(current.issues)==data(q.issues) and current.status()["next"]==next_
+                     and current.outbox_status==q.outbox_status,"COMPLETION_SCHEDULER_CHANGED")
+            tick=step("tick",{},confirm_claim=True,precheck=verify_choice)
+            if not tick.get("launch") and not tick.get("quality_pending"):
+                if tick.get("status") in ("needs_repair","migration_required"):return stop("queue_requires_reconciliation",reconcile=True)
+                # No confirmed claim; maintenance may register a finding,
+                # supersede an inspection or hold a conflicted integration.
+                # Stop if the transition made no progress.
+                if tick.get("seq")==status["seq"]:return stop("no_progress")
+                phase="dispatch";continue
+            phase="claim_readback"
+            current,tip=session.snapshot(expected=tip);row=current.active_rows.get(tick.get("job_id"))
+            need(row and row["state"]=="assigned" and row["seq"]==tick["seq"] and next_ and row["role"]==next_["role"],"COMPLETION_CLAIM_MISMATCH")
+            claim={"project":project.identity,"job":row["job"],"role":row["role"],"claim_seq":row["seq"],
+                   "claim_receipt":durable.receipt(current,row),"description":current.job(row) if row["role"]!="inspection" else tick["job"]}
+            out["claim"]=claim
+            if row.get("quality_pending"):return stop("quality_capture_required",quality_render=True)
+            if not endpoint:
+                # Native is not a one-shot provider delivery protocol. Never
+                # create a running native row or return a launch on its behalf.
+                return stop("native_claim_requires_explicit_start",native_claim=True)
+            phase="start"
+            launch=step("durable-start",{k:claim[k] for k in ("project","job","claim_seq","claim_receipt")}|{"actor":endpoint["actor"]})
+            if launch.get("run") is True and launch.get("durable_launch"):
+                return out|{"phase":"ready_for_host_delivery","reason":"verified_one_shot_intent","run":True,"launch":True,
+                            "next_launch":launch,"provider_invoked":False}
+            return stop("start_did_not_admit")
+        return stop("maintenance_step_budget_exhausted" if p["max_steps"] else "dispatch_disabled")
+    except PostCommitUnknown as e:
+        return stop("post_cas_uncertain",reconcile=True,unknown=True,error=e.result["error"],uncertain=safe_result(e.result))
+    except ERRORS as e:
+        # A write may have succeeded before a transport/receipt error. Never
+        # issue another mutation in this chain, nor return a partial launch.
+        return stop("phase_failed",reconcile=True,error=str(e))
