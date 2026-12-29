@@ -25,6 +25,8 @@ ACTIONS = [
     "capabilities",
     "queue",
     "tick",
+    "quality-render",
+    "quality-ready",
     "resume",
     "start",
     "check",
@@ -372,6 +374,7 @@ class Queue:
                 out["strategy"]="whole_blend"
                 out["exclusive"]=True
                 if r["role"]=="review":
+                    if r.get("quality_pending"):out["quality_pending"]=True
                     if r.get("quality_receipt"):
                         out["quality_receipt"]=r["quality_receipt"];out["quality_receipt_sha256"]=sha(data(r["quality_receipt"]))
                     out["pass_fields"]=["base","candidate"]
@@ -399,6 +402,7 @@ class Queue:
             if r["role"]=="review":
                 out["patch_sha256"]=r["patch_sha256"]
         if r["role"] == "review":
+            if r.get("quality_pending"):out["quality_pending"]=True
             if r.get("quality_receipt"):
                 out["quality_receipt"]=r["quality_receipt"];out["quality_receipt_sha256"]=sha(data(r["quality_receipt"]))
             out["pass_fields"] = ["base", "candidate"]
@@ -432,6 +436,7 @@ class Queue:
         for r in sorted(self.active_rows.values(), key=lambda a: a["seq"]):
             row = {k: r.get(k) for k in
                    ("job", "issue", "role", "thread", "state", "scope", "at", "event")}
+            if r.get("quality_pending"):row["quality_pending"]=True
             row["input_changed"] = self.info[r["issue"]]["source"] != r["source"] if r["role"]!="inspection" else False
             row["blocked"] = self.info[r["issue"]]["blocked"] if r["role"]!="inspection" else None
             row["base_stale"] = r.get("basis") != self.basis
@@ -496,14 +501,18 @@ class Queue:
         b["heads"][n] = sha(body.encode())
         b["pending"] = {"issue": n, "body": body}
         self.store.authorize()
-        if event in ("claim", "start", "extend", "resume", "finish","intake"):
+        if event in ("claim", "start", "extend", "resume", "finish","intake","quality_ready"):
             self.store.verify_input(n, self.issues[n], r["basis"] if self.project.component and r["role"]=="worker" else self.basis, metadata_only=r["role"] in ("research","screen"))
         if r.get("candidate") and (r["state"] in ("review_wait", "reviewed")
-                or r.get("role") == "review" and event in ("claim", "start", "resume")):
+                or r.get("role") == "review" and event in ("claim", "start", "resume","quality_ready")):
             self.store.verify_candidate(r["candidate"], self.basis)
-        if r.get("role")=="review" and self.project.cfg.get("quality_v1") and event in ("claim","start","resume","finish"):
-            from .quality import check
-            check(self.project,r.get("quality_receipt"),self.basis,r["candidate"],r["job"])
+        if r.get("role")=="review" and self.project.cfg.get("quality_v1") and event in ("claim","start","resume","finish","quality_ready"):
+            if r.get("quality_pending"):
+                need(event in ("claim","resume") and r["state"]=="assigned" and not r.get("quality_receipt")
+                     and not reply.get("launch") and not reply.get("run"),"QUALITY_CAPTURE_PENDING")
+            else:
+                from .quality import check
+                check(self.project,r.get("quality_receipt"),self.basis,r["candidate"],r["job"])
         if r["state"] == "reviewed":
             # One fast-forward publishes the inspection, next input and slot release.
             if self.project.whole(r.get("scope")) and "geometry_v1" in self.project.model:
@@ -531,6 +540,45 @@ class Queue:
         retain=self.project.component and state=="review_wait"
         r.update(state=state, resources=r.get("resources",[]) if retain else [], released=not retain)
         return self.save(r, event, {"released": not retain, "poll": True})
+
+    def prepare_quality(self,r):
+        self.store.authorize()
+        self.store.verify_candidate(r["candidate"],self.basis)
+        r.pop("quality_receipt",None)
+        r.pop("quality_pending",None)
+        if self.project.cfg.get("quality_async_v1"):
+            r["quality_pending"]=True
+            return
+        r["quality_receipt"]=self.store.quality_capture(r["job"],self.basis,r["candidate"])
+
+    def quality_reply(self,r):
+        if r.get("quality_pending"):
+            return {"quality_render":True,"quality_pending":True,"poll":True,
+                    "launch":False,"run":False,"job":self.job(r)}
+        return {"launch":True,"job":self.job(r)}
+
+    def quality_action(self,cmd,x):
+        from .quality_async import publish,load
+        need(set(x)=={"job"},"QUALITY_ACTION_FIELDS")
+        r=self.active_rows.get(x["job"])
+        need(r and r["role"]=="review" and r["state"]=="assigned" and r.get("quality_pending") is True
+             and not r.get("quality_receipt"),"QUALITY_JOB_NOT_PENDING")
+        need(r["basis"]==self.basis and r["base"]==self.basis["commit"],"STALE_BASE")
+        need(r["source"]==self.info[r["issue"]]["source"] and not self.info[r["issue"]]["blocked"],"INPUT_CHANGED_OR_HELD")
+        self.store.authorize()
+        self.store.verify_input(r["issue"],self.issues[r["issue"]],self.basis)
+        self.store.verify_candidate(r["candidate"],self.basis)
+        if cmd=="quality-render":
+            # No board/Issue mutations on this entire path. The writer remains free.
+            receipt=self.store.quality_capture(r["job"],self.basis,r["candidate"])
+            from .quality import check
+            check(self.project,receipt,self.basis,r["candidate"],r["job"])
+            digest=publish(self.project,receipt)
+            return {"job_id":r["job"],"captured":True,"receipt_sha256":digest,"launch":False,"run":False}
+        # Caller cannot supply a receipt, file or chosen image. Read trusted private spool.
+        r["quality_receipt"]=load(self.project,r["job"],self.basis,r["candidate"])
+        r.pop("quality_pending",None)
+        return self.save(r,"quality_ready",{"launch":True,"job":self.job(r)})
 
     def handle(self, cmd, x):
         if cmd == "queue":
@@ -561,6 +609,9 @@ class Queue:
             return {"repaired": True, "seq": b["seq"], "launch": False, "run": False}
         need(not self.legacy, "MIGRATION_REQUIRED")
         need(not self.missing, "PENDING_COMMENT")
+        if cmd in ("quality-render","quality-ready"):
+            need(not self.research_only,"RESEARCH_ONLY")
+            return self.quality_action(cmd,x)
         if self.project.workflow and not self.research_only:
             if cmd=="retry" and x.get("event") in self.inspections:return inspection_flow.retry(self,x["event"],x)
             if x.get("job") in self.active_rows and self.active_rows[x["job"]]["role"]=="inspection":
@@ -614,8 +665,7 @@ class Queue:
                     return self.end(r,"held","conflict")
                 r["integration_job"]=r["job"]
             if r["role"]=="review" and self.project.cfg.get("quality_v1"):
-                self.store.authorize();self.store.verify_candidate(r["candidate"],self.basis)
-                r["quality_receipt"]=self.store.quality_capture(r["job"],self.basis,r["candidate"])
+                self.prepare_quality(r)
             if r["role"] in ("research","screen"):
                 if self.project.workflow:
                     # Freeze the already-confirmed comparison cohort. Later
@@ -623,7 +673,7 @@ class Queue:
                     # state changes still invalidate the original snapshot.
                     r["comparison_issues"]=sorted((k for k in self.info if k!=n and k not in self.outbox_hidden),key=int)
                 r["comparison"] = self.research(n,r.get("comparison_issues"))[2]["snapshot"]
-            return self.save(r, "claim", {"launch": True, "job": self.job(r)})
+            return self.save(r, "claim", self.quality_reply(r))
         if cmd == "retry":
             n = str(x["issue"])
             r = self.rows[n]
@@ -656,6 +706,7 @@ class Queue:
         need(r["job"] == a["job"], "INCONSISTENT_JOB")
         need(not self.research_only or r["role"] == "research", "RESEARCH_ONLY")
         if cmd == "release":
+            if r.get("quality_pending"):need(x.get("capture_stopped") is True,"CONFIRM_QUALITY_CAPTURE_STOPPED")
             need(x["seq"] == r["seq"], "STALE_RELEASE")
             r["reason"] = text(x["reason"])
             return self.end(r, "held", "release")
@@ -692,15 +743,17 @@ class Queue:
                     r["reason"] = "Comparison set changed before research started."
                     return self.end(r, "discovered", "stale_comparison")
             if cmd == "resume":
+                if r.get("quality_pending"):need(x.get("capture_stopped") is True,"CONFIRM_QUALITY_CAPTURE_STOPPED")
                 need(x["seq"] == r["seq"], "STALE_RESUME")
                 del self.board["active"][r["job"]]
                 r["job"] = a["job"] = secrets.token_hex(16)
                 self.board["active"][r["job"]] = a
                 if r["role"]=="review" and self.project.cfg.get("quality_v1"):
-                    self.store.authorize();r["quality_receipt"]=self.store.quality_capture(r["job"],self.basis,r["candidate"])
+                    self.prepare_quality(r)
                 return self.save(
-                    r, "resume", {"launch": True, "job": self.job(r), "recovered": True}
+                    r, "resume", self.quality_reply(r)|{"recovered":True}
                 )
+            need(not r.get("quality_pending"),"QUALITY_CAPTURE_PENDING")
             need(
                 thread not in ["inspection", r.get("worker"), r.get("researcher"), r.get("screen_actor")],
                 "INDEPENDENT_THREAD_REQUIRED",

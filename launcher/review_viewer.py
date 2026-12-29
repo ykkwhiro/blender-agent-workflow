@@ -113,7 +113,7 @@ def render(queue,monitor=None,evidence=None,generated_at=None,project=None,runti
     manual_rows=[{k:v for k,v in row.items() if k not in ("candidate_label","previous_label")} for row in (evidence or {}).get("comparisons",[]) if isinstance(row,dict)]
     if basis_updated_at is None and isinstance(evidence,dict) and evidence.get("basis")==basis and basis:
         basis_updated_at=evidence.get("basis_updated_at")
-    jobs=[dict(row,at=local(row.get("at"))) for row in jobs]
+    jobs=[dict(row,at=local(row.get("at")),state="品質撮影・検証待ち（レビュアー未起動）" if row.get("quality_pending") else row.get("state")) for row in jobs]
 
     # Queue running is not actual execution. No direct, verified inventory = unknown.
     if not isinstance(actual,(int,dict,list)): actual=None

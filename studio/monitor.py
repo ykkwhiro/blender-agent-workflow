@@ -27,6 +27,7 @@ DEFAULT_THRESHOLDS = {
     "runtime_fresh_s": 180,
     "dispatch_stall_s": 180,
     "assigned_s": 180,
+    "quality_capture_s": 1800,
     "actor_missing_s": 120,
     "callback_s": 120,
     "heartbeat_s": 300,
@@ -482,6 +483,7 @@ def assess(project, payload, *, now=None):
             a = actors.get(job)
             stats["jobs"].append({"job": job, "issue": r["issue"], "role": r["role"], "state": r["state"],
                                   "thread": r.get("thread"), "scope": r.get("scope", []),
+                                  "quality_pending": bool(r.get("quality_pending")),
                                   "seconds_since_transition": wait, "stage_seconds": stage_age,
                                   "observed_actor_state": a["state"] if a is not None else "unknown",
                                   "input_changed": queue.info[r["issue"]]["source"] != r["source"] if r["role"]!="inspection" else False,
@@ -490,6 +492,12 @@ def assess(project, payload, *, now=None):
                 continue
             ev = {"job": job, "issue": r["issue"], "role": r["role"],
                   "thread": r.get("thread"), "seconds_since_transition": wait}
+            if r["state"]=="assigned" and r.get("quality_pending"):
+                if wait>=limits["quality_capture_s"] and runtime["mode"] not in WAIT_MODES:
+                    add("QUALITY_CAPTURE_LONG",job,"warning",
+                        "Pre-review quality capture has exceeded its expected duration; no reviewer has been launched.",
+                        ev,"Inspect trusted capture process/spool and exact receipt; do not bypass the quality gate.")
+                continue
             if r["state"] == "assigned" and wait >= limits["assigned_s"]:
                 if runtime["mode"] not in WAIT_MODES:
                     add("ASSIGNMENT_NOT_STARTED", job, "warning",

@@ -39,6 +39,7 @@ class Project:
                  and type(w["max_findings"]) is int and 1<=w["max_findings"]<=20,"WORKFLOW_CONFIG")
         from .quality import policy
         policy(self)
+        need(type(cfg.get("quality_async_v1",False)) is bool and (not cfg.get("quality_async_v1") or cfg.get("quality_v1")),"QUALITY_ASYNC_CONFIG")
         need(not self.workflow or cfg.get("quality_v1"),"WORKFLOW_REQUIRES_QUALITY_POLICY")
         strategy=cfg["model"].get("strategy","whole_blend")
         need(strategy in ("whole_blend","typed_blender_v1","typed_exclusive_v1"),"UNSUPPORTED_MODEL_STRATEGY")
@@ -119,7 +120,7 @@ class Project:
         # Capacity tuning does not rewrite history; incompatible project/lock/model policies do.
         # Absolute local directory can differ on a metadata-only research runner.
         policy = {k: v for k, v in self.cfg.items() if k not in
-                  {"capacity", "total_limit", "ready_backlog", "v2_compatible"}}
+                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1"}}
         policy["model"] = {k: v for k, v in self.model.items() if k != "root"}
         return sha(data(policy))
 

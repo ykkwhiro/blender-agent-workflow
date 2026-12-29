@@ -51,4 +51,23 @@ class HostTest(unittest.TestCase):
   self.host.launch=Mock();self.host.reap()
   self.assertEqual(self.host.launch.call_args.args[0]["job"]["scope"],["panel_left"])
   self.assertEqual(self.host.launch.call_args.args[1]["grant"],"new")
+ def test_quality_process_is_not_reviewer_until_ready(self):
+  import io
+  from unittest.mock import patch
+  self.job={"job":"a"*32,"role":"review","quality_pending":True}
+  capture=Mock();capture.stdin=io.StringIO();capture.poll.return_value=None
+  self.host.launch=Mock()
+  self.host.dispatch=Mock(return_value={"launch":True,"job_id":self.job["job"],"job":{"job":self.job["job"],"role":"review"}})
+  with patch("launcher.component_host.subprocess.Popen",return_value=capture) as pop:
+   self.host.launch_quality({"job":self.job,"quality_render":True,"launch":False})
+   self.assertIn("quality-render",pop.call_args.args[0])
+  self.assertFalse(self.host.jobs)
+  self.host.reap_quality();self.host.dispatch.assert_not_called();self.host.launch.assert_not_called()
+  row=self.host.capture_jobs[self.job["job"]]
+  row["log"].write(json.dumps({"job_id":self.job["job"],"captured":True,"launch":False}));row["log"].flush()
+  capture.poll.return_value=0;capture.returncode=0
+  self.host.reap_quality()
+  self.host.dispatch.assert_called_once_with("quality-ready",{"job":self.job["job"]})
+  self.host.launch.assert_called_once()
+  self.assertFalse(self.host.capture_jobs)
 if __name__=="__main__":unittest.main(verbosity=2)

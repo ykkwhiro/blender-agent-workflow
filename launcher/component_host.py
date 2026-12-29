@@ -26,7 +26,7 @@ def role_commands(path,project=None):
 class Host:
     def __init__(self,config,commands,runtime_out=None,coverage="partial",spool=None):
         self.config=str(Path(config).resolve())
-        self.commands=commands;self.jobs={};self.runtime_out=runtime_out
+        self.commands=commands;self.jobs={};self.capture_jobs={};self.runtime_out=runtime_out
         self.coverage=coverage;self.project=load(self.config)
         self.spool=Path(spool or Path(self.project.model["root"])/"role-spool")
         need(not runtime_out or Path(runtime_out).is_absolute() and Path(runtime_out)!=Path(self.config),"RUNTIME_OUT_PATH")
@@ -42,6 +42,41 @@ class Host:
         # an unconfirmed claim or retry an uncertain mutation automatically.
         need(res.returncode==0 and "error" not in out,"DISPATCH_UNCERTAIN "+str(out))
         return out
+    def launch_quality(self,claim):
+        job=claim["job"];key=job["job"]
+        need(claim.get("quality_render") is True and claim.get("launch") is False
+             and job["role"]=="review" and job.get("quality_pending") is True and key not in self.capture_jobs,
+             "QUALITY_CLAIM_NOT_CONFIRMED")
+        self.spool.mkdir(mode=0o700,parents=True,exist_ok=True)
+        need(self.spool.resolve()==self.spool,"SPOOL_PATH")
+        folder=self.spool/(key+"-quality");folder.mkdir(mode=0o700)
+        atomic_json(folder/"input.json",{"job":key,"quality_pending":True})
+        log=open(folder/"result.json","w+");err=open(folder/"stderr.txt","w+")
+        try:
+            args=[sys.executable,"-m","studio.dispatch","quality-render","--config",self.config,"--live"]
+            proc=subprocess.Popen(args,cwd=ROOT,stdin=subprocess.PIPE,stdout=log,stderr=err,text=True)
+            proc.stdin.write(json.dumps({"job":key}));proc.stdin.close()
+            self.capture_jobs[key]={"process":proc,"log":log,"err":err,"folder":folder}
+        except BaseException:
+            log.close();err.close()
+            # Preserve private spool and pending receipt; no automatic release.
+            raise
+    def reap_quality(self):
+        for key,row in list(self.capture_jobs.items()):
+            if row["process"].poll() is None:continue
+            confirmed=False
+            try:
+                row["log"].seek(0);result=json.load(row["log"])
+                need(row["process"].returncode==0 and result.get("captured") is True
+                     and result.get("job_id")==key and result.get("launch") is False,"QUALITY_CAPTURE_UNCERTAIN")
+                ready=self.dispatch("quality-ready",{"job":key})
+                need(ready.get("launch") is True and ready.get("job_id")==key,"QUALITY_READY_UNCONFIRMED")
+                confirmed=True;del self.capture_jobs[key]
+                self.launch(ready)
+            finally:
+                row["log"].close();row["err"].close()
+                if confirmed:shutil.rmtree(row["folder"])
+
     def launch(self,claim,continuation=None):
         job=claim["job"];key=job["job"];role=job["role"]
         actor=continuation["thread"] if continuation else "host-"+secrets.token_hex(12)
@@ -132,14 +167,17 @@ class Host:
         need(not self.spool.exists() or not any(self.spool.iterdir()),"UNRECONCILED_PRIVATE_SPOOL")
         while True:
             self.observe()
+            self.reap_quality()
             self.reap()
             result=self.dispatch("tick")
+            if result.get("quality_render") is True:
+                self.launch_quality(result);self.observe();continue
             if result.get("launch") is True:
                 self.launch(result);self.observe();continue
             need(result.get("status") not in ("needs_repair","migration_required"),"DISPATCH_NOT_READY")
             if result.get("poll"):continue
-            if once and not self.jobs:return
-            time.sleep(poll if self.jobs else idle_poll)
+            if once and not self.jobs and not self.capture_jobs:return
+            time.sleep(poll if self.jobs or self.capture_jobs else idle_poll)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

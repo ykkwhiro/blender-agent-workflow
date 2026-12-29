@@ -72,6 +72,13 @@ def describe(project):
         out["capabilities"]["deduplication"]={"status":"available","entry":"screen finish","requires":["independent low-cost screen adapter","exact comparison snapshot"],"outcomes":["new","duplicate","recurrence","held"]}
         out["capabilities"]["quality_gate"]={"status":"available","entry":"review claim/start/pass","requires":["trusted exact basis/candidate renders","reference SHA256","receipt SHA256"],"render_adapter":"configured static argv" if project.cfg.get("quality_v1",{}).get("adapter") else "built-in named scenes"}
         out["installation"]["verify"].append("python tests/workflow_test.py")
+    if project.cfg.get("quality_v1"):
+        out["capabilities"]["async_quality_capture"]={
+            "status":"available" if project.cfg.get("quality_async_v1") else "optional",
+            "requires":["trusted local capture and shared private model/evidence store","serialized quality-ready CAS"],
+            "entry":"tick claim -> quality-render -> quality-ready -> start",
+            "enabled":bool(project.cfg.get("quality_async_v1")),"receipt_required":True}
+        out["installation"]["verify"].append("python tests/quality_async_test.py")
     out["capabilities"]["workflow_monitor"] = {
         "status":"available","entry":"python -m studio.monitor --capabilities / python -m launcher.monitor_service",
         "requires":["complete read-only queue/receipt snapshot","prior monitor state"],
