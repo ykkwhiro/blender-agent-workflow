@@ -80,6 +80,18 @@ def describe(project):
             scope=["whole_blend"], operation_types=["whole_blend"],
             requires=["exclusive reservation until independent review","base and candidate hash","pass"])
         out["capabilities"]["worker_submission"]["exclusive_fields"]=["grant","base","changed","candidate","result","evidence"]
+        supported=bool(project.workflow and project.cfg.get("quality_v1") and
+                       not any(k in project.model for k in ("geometry_v1","dynamic_v1")) and
+                       any(s["type"]=="material" for s in project.model["resources"].values()))
+        out["capabilities"]["whole_dependency_migration"]={
+            "status":"available" if supported else "unsupported",
+            "entry":"python -m studio.whole_dependency_migration",
+            "requires":["exclusive whole worker grant and independent running review",
+                        "verified quality receipt, strict additive dependency and lock proof",
+                        "drained other roles, explicit operator-approved pinned plan"],
+            "limits":"Existing native material selectors only. Existing geometry/UV/attributes and IDs protected; only output-reachable declared packed image/shader group dependency additions, named shader attributes and used new UV layers. Geometry/dynamic policy projects unsupported. No ordinary review promotion of incompatible material selectors.",
+            "atomic_basis_and_config":True}
+
     if project.workflow:
         out["capabilities"]["inspection"]={"status":"available","entry":"tick / inspection start/finish","perspectives":project.workflow["perspectives"],"requires":["trusted configured inspection role command","model basis events"]}
         out["capabilities"]["ticket_intake"]={"status":"available","entry":"inspection finish → durable Issue outbox","basis_events":True}

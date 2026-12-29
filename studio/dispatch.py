@@ -505,6 +505,30 @@ class Queue:
                 "launch": False, "run": False, "poll": False}
 
     def save(self, r, event, reply):
+        dependency = getattr(self,"_whole_dependency",None)
+        if r["state"] == "reviewed" and self.project.whole(r.get("scope")):
+            if dependency:
+                target,plan=dependency
+                need(event=="finish" and plan["job"]==r["job"] and plan["reviewer"]==r["thread"]
+                     and plan["candidate"]==r["candidate"] and plan["basis"]==self.basis
+                     and plan["source_identity"]==self.project.identity and plan["target_identity"]==target.identity
+                     and plan["expected_ref"]==self.rev and plan["seq"]==self.board["seq"],
+                     "DEPENDENCY_TRANSITION_STALE")
+                r["dependency_transition"]={k:plan[k] for k in
+                    ("plan_sha256","source_identity","target_identity","source_config","target_config",
+                     "expected_ref","approval_reference","changes","history","quality_receipt_sha256")}
+                r["dependency_transition"]["model_proof_sha256"]=sha(data(plan["proof"]))
+                r["dependency_transition"]["added_ids"]=plan["proof"]["added_ids"]
+                r["dependency_transition"]["new_attributes"]=plan["proof"]["new_attributes"]
+            else:
+                # A whole worker may change a material, but an ordinary
+                # promotion must not install an unusable typed dependency
+                # configuration. Additional material dependencies require an
+                # explicit paired model/config review migration.
+                mats=[k for k,s in self.project.model["resources"].items() if s["type"]=="material"]
+                if mats:
+                    from .whole_dependency_migration import probe
+                    probe(self.project,self.model,r["candidate"],selectors_only=True)
         b = self.board
         b["seq"] += 1
         # Same thread, callback, and clock tick must still yield sibling commits.
@@ -535,6 +559,9 @@ class Queue:
             if self.project.whole(r.get("scope")) and "geometry_v1" in self.project.model:
                 need(self.store.delta().whole_guard(r["candidate"]) == r["candidate_guard"],"GUARD_CHANGED")
                 b["protected"] = r["candidate_guard"]
+            if dependency:
+                b["project"]=dependency[0].identity
+                reply["project"]=b["project"]
             b["basis"] = r["candidate"]
             b["basis_updated_at"]=r["at"]
             inspection_flow.append_events(b,self.project,b["basis"])
