@@ -624,6 +624,10 @@ class Queue:
     def handle(self, cmd, x):
         if cmd == "queue":
             out = self.status()
+            if out["next"] and out["next"]["role"] == "inspection":
+                changes, _ = inspection_flow.replacements(self, out["next"]["event"])
+                if out["next"]["event"] in changes:
+                    out["supersede_on_tick"] = changes
             if out["next"] and out["next"]["role"] == "worker":
                 out["ready_heads"] = {o["issue"]: self.board["heads"][o["issue"]]
                                       for o in self.eligible if o["role"] == "worker"}
@@ -685,6 +689,10 @@ class Queue:
             if not self.eligible:
                 return self.status()
             o = option if selection else self.eligible[0]
+            if o["role"]=="inspection":
+                maintenance = inspection_flow.supersede(self, o["event"])
+                if maintenance:
+                    return maintenance
             if self.project.workflow and self.board.get("outbox_prefer_claim"):self.board["outbox_prefer_claim"]=False
             n = o["issue"]
             if o["role"]=="inspection":return inspection_flow.claim(self,self.inspections[o["event"]])

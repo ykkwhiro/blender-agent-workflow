@@ -28,7 +28,262 @@ def validate(q):
         need(r["state"] in ("waiting","assigned","running","publishing","complete","held"),"INSPECTION_STATE")
         need(r["role"]=="inspection" and r["issue"]=="inspection:"+k,"INSPECTION_IDENTITY")
         q.model.validate(r["basis"])
+        if "superseded_by" in r:
+            target = events.get(r["superseded_by"])
+            need(r["state"] == "held" and r["findings"] == [] and "job" not in r
+                 and "thread" not in r and target and target["state"] == "complete" and target["findings"] == []
+                 and set(r.get("inspection_commits", {})) == {"assigned","running","complete"}
+                 and re.fullmatch("[a-f0-9]{40}",r.get("inception_commit",""))
+                 and len(set(r["inspection_commits"].values())) == 3
+                 and all(re.fullmatch("[a-f0-9]{40}", ref) for ref in r["inspection_commits"].values())
+                 and target["perspective"] == r["perspective"] and target["basis"] != r["basis"]
+                 and target["seq"] < r["seq"] <= q.board["seq"]
+                 and r.get("inspection_spec") == inspection_spec(q.project)
+                 and r.get("receipt_sha256") == sha(data(target)), "INSPECTION_SUPERSESSION")
     return events
+
+# The v1 inspection specification is project-wide. Project.identity pins
+# workflow_v1 and quality_v1, and supported same-ref migrations preserve both.
+# Never infer equivalence for an extended event schema or a retried wait.
+_PRISTINE = {"at", "basis", "event", "findings", "issue", "perspective", "role", "state"}
+
+
+def inspection_spec(project):
+    return sha(data([project.workflow, project.cfg["quality_v1"]]))
+
+
+def _candidates(q):
+    """Read-only plan from validated events on this exact board revision."""
+    if (not q.project.workflow or q.missing or q.active_rows or q.reserved
+            or any(r.get("quality_pending") for r in q.rows.values()) or q.board["project"] != q.project.identity
+            or not q.board.get("basis_updated_at")
+            or any(v for k, v in q.outbox_status.items() if k != "prefer_claim")):
+        return {}
+    changes = {}
+    for key, old in q.inspections.items():
+        if (set(old) != _PRISTINE or old["state"] != "waiting" or old["findings"] != []
+                or old["basis"]["commit"] == q.basis["commit"]):
+            continue
+        current = q.inspections.get(event_key(q.basis, old["perspective"]))
+        if (not current or set(current) != _PRISTINE | {"seq", "job", "thread"}
+                or current["state"] != "complete" or current["basis"] != q.basis
+                or current["perspective"] != old["perspective"]
+                or type(current["seq"]) is not int or not 3 <= current["seq"] <= q.board["seq"]
+                or not re.fullmatch("[a-f0-9]{32}", current["job"] or "")
+                or not re.fullmatch("[A-Za-z0-9_.:-]{1,125}", current["thread"] or "")
+                or current["thread"] == "inspection" or current["job"] in q.active_rows):
+            continue
+        if current["findings"] != []:
+            continue
+        try:
+            before, update, done = map(datetime.fromisoformat,
+                                      (old["at"], q.board["basis_updated_at"], current["at"]))
+            if not (before.tzinfo and before < update <= done):
+                continue
+        except (ValueError, TypeError):
+            continue
+        changes[key] = current["event"]
+    return changes
+
+
+def _installation(q, before, after):
+    """A new cohort can only appear in the same CAS as a passing review."""
+    from .issue_store import decode
+    pending = after["pending"]
+    issue = pending["issue"]
+    notes = {sha(c["body"].encode()): c["body"] for c in q.issues[issue]["notes"]
+             if c["user"]["login"] == q.project.owner}
+    prior = decode(notes[before["heads"][issue]], q.project)
+    result = decode(notes[after["heads"][issue]], q.project)
+    job = result["job"]
+    need(before["active"][job] == dict(job=job, issue=issue)
+         and after["active"] == {k:v for k,v in before["active"].items() if k != job}
+         and after["heads"] == before["heads"] | {issue:sha(pending["body"].encode())}
+         and prior["state"] == "running" and prior["event"] == "start"
+         and prior["seq"] <= before["seq"]
+         and result["state"] == "reviewed" and result["event"] == "finish"
+         and result["verdict"] == "pass" and result["released"] is True
+         and result["seq"] == after["seq"] and result["at"] == after["basis_updated_at"]
+         and result["reviewer"] == result["thread"] != result["worker"]
+         and result["role"] == "review" and result["issue"] == issue
+         and result["basis"] == before["basis"] and result["candidate"] == after["basis"]
+         and all(prior[k] == result[k] for k in
+                 ("role", "issue", "thread", "job", "basis", "candidate", "quality_receipt")),
+         "INSPECTION_REVIEW")
+    receipt = result["quality_receipt"]
+    need(receipt["job"] == job and receipt["basis"] == before["basis"]
+         and receipt["candidate"] == after["basis"], "INSPECTION_QUALITY")
+    events = after["inspection_events"]
+    cohort = {event_key(after["basis"], p) for p in q.project.workflow["perspectives"]}
+    need(events.keys() - before["inspection_events"].keys() == cohort
+         and all(events[k] == v for k,v in before["inspection_events"].items()),
+         "INSPECTION_INSTALL")
+    for key in cohort:
+        row = events[key]
+        need(set(row) == _PRISTINE and row["state"] == "waiting" and row["findings"] == []
+             and row["basis"] == after["basis"]
+             and datetime.fromisoformat(row["at"]) >= datetime.fromisoformat(result["at"]),
+             "INSPECTION_INITIAL_ROW")
+    return cohort
+
+
+def _root(q, board):
+    from .receipt_repair import canonical_root
+    if board["seq"] == 0:
+        canonical_root(q, board)
+        return
+    # The original dispatcher could create the ref on the first seed claim.
+    # This is an anchor for later review-created cohorts only, never evidence
+    # that a seed event itself was untouched before that first claim.
+    need(board["seq"] == 1, "INSPECTION_TRUNCATED_ROOT")
+    events = board["inspection_events"]
+    assigned = [r for r in events.values() if r["state"] == "assigned"]
+    need(len(assigned) == 1, "INSPECTION_ROOT_CLAIM")
+    first = assigned[0]
+    need(first["seq"] == 1 and first["thread"] is None
+         and re.fullmatch("[a-f0-9]{32}", first["job"]), "INSPECTION_ROOT_JOB")
+    seed = dict(board, seq=0, inspection_events=events.copy())
+    del seed["transition"]
+    seed["inspection_events"][first["event"]] = dict(
+        {k:v for k,v in first.items() if k not in ("seq","thread","job")}, state="waiting")
+    canonical_root(q, seed)
+
+
+def _prove(q, old_keys, targets):
+    """One pinned first-parent walk for the whole batch, not one per event.
+
+    Every edge affecting the replacement must be an exact lifecycle write.
+    Interleaved jobs may advance the board, but cannot rewrite that event.
+    Every historical wait must survive byte-for-byte from a proven install.
+    Continue to the root to exclude deletion and replay before that install.
+    """
+    from .receipt_repair import history_schema
+    targets = set(targets)
+    older = set(old_keys)
+    origins = {}
+    proof = {key: {} for key in targets}
+    transitions = set()
+    child = None
+    expected, seq = q.rev, q.board["seq"]
+    for rev, board, parent in q.store.state_history(q.rev):
+        history_schema(q, board)
+        need(rev == expected and board["seq"] == seq, "INSPECTION_CHAIN")
+        if child is None:
+            need(data(board) == data(q.board), "INSPECTION_TIP")
+        if seq:
+            token = board["transition"]
+            need(re.fullmatch("[a-f0-9]{32}", token) and token not in transitions,
+                 "INSPECTION_TRANSITION")
+            transitions.add(token)
+        events = board["inspection_events"]
+        if child is not None:
+            if child["project"] != board["project"]:
+                # Only an exact drained additive migration preserves the
+                # inspection specification across project identities.
+                stamp = sha(data(["additive-v1",rev,child["project"],seq]))[:32]
+                need(not board["active"] and child == dict(board, seq=seq+1,
+                     project=child["project"], transition=stamp), "INSPECTION_MIGRATION")
+            if child["basis"] != board["basis"]:
+                cohort = _installation(q, board, child)
+                need(not cohort.intersection(origins), "INSPECTION_REPLAY")
+                for key in cohort:
+                    origins[key] = child_rev
+            else:
+                need(events.keys() == child["inspection_events"].keys()
+                     and board.get("basis_updated_at") == child.get("basis_updated_at"),
+                     "INSPECTION_EVENT_GAP")
+        # Walking backwards, a key can disappear only on its installation
+        # edge. No older revision may contain it, even under a different job.
+        for key in older:
+            if key in origins:
+                need(key not in events, "INSPECTION_REAPPEARED")
+            else:
+                need(events[key] == q.inspections[key], "INSPECTION_OLD_CHANGED")
+        if board.get("pending"):
+            need(not any(key in board["pending"]["body"] for key in older),
+                 "INSPECTION_OLD_RECEIPT")
+        if board["basis"] != q.basis:
+            need(targets.isdisjoint(events) and targets <= origins.keys(), "INSPECTION_ORIGIN")
+            if parent is None:
+                _root(q, board)
+                if seq == 0:
+                    origins.update(dict.fromkeys(events, rev))
+                need(older <= origins.keys() and all(set(v) == {"assigned","running","complete"}
+                     for v in proof.values()), "INSPECTION_INCOMPLETE_CHAIN")
+                return proof, {key: origins[key] for key in older}
+            child, child_rev = board, rev
+            expected, seq = parent, seq-1
+            continue
+        need(board["project"] == q.project.identity and not targets.intersection(origins)
+             and board["basis_updated_at"] == q.board["basis_updated_at"], "INSPECTION_BASIS")
+        for key in targets:
+            row, final = events[key], q.inspections[key]
+            need(final["job"] not in board["active"]
+                 and all(k == key or e.get("job") != final["job"] for k, e in events.items()),
+                 "INSPECTION_JOB_REUSE")
+            need(row["findings"] == [] and row["basis"] == q.basis
+                 and row["perspective"] == final["perspective"], "INSPECTION_HISTORY")
+            if child is None or data(child["inspection_events"][key]) == data(row):
+                continue
+            newer = child["inspection_events"][key]
+            state = newer["state"]
+            previous = {"complete":"running", "running":"assigned", "assigned":"waiting"}
+            need(state in previous and row["state"] == previous[state] and state not in proof[key],
+                 "INSPECTION_ORDER")
+            need(type(newer["seq"]) is int and newer == dict(
+                     row, state=state, at=newer["at"], seq=seq+1, job=final["job"],
+                     thread=None if state == "assigned" else final["thread"])
+                 and datetime.fromisoformat(row["at"]) <= datetime.fromisoformat(newer["at"]),
+                 "INSPECTION_ACTOR")
+            # Only claim can also consume the outbox preference bit.
+            prior = dict(board, seq=seq+1, transition=child["transition"],
+                         inspection_events=dict(events, **{key:newer}))
+            if state == "assigned" and prior.get("outbox_prefer_claim"):
+                prior["outbox_prefer_claim"] = False
+            need(data(prior) == data(child), "INSPECTION_MIXED_WRITE")
+            proof[key][state] = child_rev
+        child, child_rev = board, rev
+        expected, seq = parent, seq-1
+    raise ValueError("INSPECTION_TRUNCATED_HISTORY")
+
+
+def replacements(q, head=None):
+    """Failure to establish provenance never authorizes skipping work."""
+    try:
+        changes = _candidates(q)
+        if not changes or (head is not None and head not in changes):
+            return {}, {}
+        return changes, _prove(q, changes, changes.values())
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return {}, {}
+
+
+def supersede(q, head):
+    changes, evidence = replacements(q, head)
+    if head not in changes:
+        return None
+    proof, origins = evidence
+    # Preserve the v3 held state, never a successful inspection.
+    checked = set()
+    for basis in [q.basis] + [q.inspections[k]["basis"] for k in changes]:
+        if data(basis) not in checked:
+            q.store.model.verify_source(q.store.api, basis)
+            checked.add(data(basis))
+    board = q.board
+    board["seq"] += 1
+    board["transition"] = secrets.token_hex(16)
+    stamp = datetime.now(UTC).isoformat()
+    spec = inspection_spec(q.project)
+    for key, replacement in changes.items():
+        old = q.inspections[key]
+        old.update(state="held", reason="superseded by completed current-basis inspection",
+                   superseded_by=replacement, superseded_at=stamp, seq=board["seq"],
+                   inception_commit=origins[key], inspection_commits=proof[replacement],
+                   inspection_spec=spec, receipt_sha256=sha(data(q.inspections[replacement])))
+    q.store.authorize()
+    q.store.commit(q.rev, board)
+    return dict(seq=board["seq"], launch=False, run=False, poll=True, superseded=changes)
+
 
 def job(q,r):
     return dict(job=r["job"],role="inspection",issue=r["issue"],event=r["event"],perspective=r["perspective"],
@@ -43,6 +298,7 @@ def commit(q,r,reply):
     return dict(seq=r["seq"],job_id=r.get("job"),state=r["state"],launch=False,run=False)|reply
 
 def claim(q,r):
+    need(r["findings"] == [], "INSPECTION_PENDING_FINDINGS")
     q.store.model.verify_source(q.store.api,r["basis"])
     r.update(state="assigned",job=secrets.token_hex(16),thread=None)
     return commit(q,r,dict(launch=True,job=job(q,r)))
@@ -187,6 +443,7 @@ def publish_next(q,r):
 def retry(q,event,x):
     r=q.inspections[event]
     need(x.get("seq")==r.get("seq") and x.get("sender_stopped") is True,"INSPECTION_RETRY_CONFIRM")
+    need("superseded_by" not in r,"INSPECTION_SUPERSEDED")
     if r["state"]=="held":
         r.update(state="waiting",findings=[],thread=None,reason=text(x["reason"]))
     else:
