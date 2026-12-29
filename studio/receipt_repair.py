@@ -157,28 +157,64 @@ def repair(q,x):
     need(not q.active_rows and not q.reserved and not q.missing and not q.outbox_status.get("posting")
          and not q.outbox_status.get("hard_block") and
          all(r["state"] not in ("assigned","running","review_wait") and "quality_pending" not in r for r in q.rows.values())
-         and all(e["state"] in ("waiting","held","complete") and "quality_pending" not in e for e in q.inspections.values()),
+         and all(e["state"] in ("waiting","held","complete","publishing") and "quality_pending" not in e for e in q.inspections.values()),
          "REPAIR_DRAIN_REQUIRED")
-    # Inspect terminal history too: the live outbox tallies publishing events
-    # only, so a malformed complete event may otherwise hide a POST.
+    # A stopped publisher may retain waiting findings and confirmed created
+    # receipts. Verify all of them without changing any inspection event.
+    # Never unblock an uncertain POST or create a new Issue here.
     seen_ids=set();seen_issues=set()
     for e in q.inspections.values():
-        fs=e["findings"]
-        need(type(fs) is list and (e["state"]=="complete" or not fs),"REPAIR_DRAIN_FINDINGS")
+        fs=e["findings"]; state=e["state"]
+        need(type(fs) is list and (state in ("complete","publishing") or not fs)
+             and (state!="publishing" or fs),"REPAIR_DRAIN_FINDINGS")
         for a in fs:
-            need(type(a) is dict and set(a)=={"id","issue","state"} and a["state"]=="created"
-                 and type(a["id"]) is str and re.fullmatch("[a-f0-9]{64}",a["id"])
-                 and type(a["issue"]) is str and re.fullmatch("[1-9][0-9]*",a["issue"])
-                 and a["id"] not in seen_ids and a["issue"] not in seen_issues,
-                 "REPAIR_DRAIN_FINDINGS")
-            seen_ids.add(a["id"]);seen_issues.add(a["issue"])
-            # Other receipts need not be repaired in this command, but every
-            # compact receipt must refer to one exact owner Issue marker.
+            need(type(a) is dict and type(a.get("id")) is str and re.fullmatch("[a-f0-9]{64}",a["id"])
+                 and a["id"] not in seen_ids,"REPAIR_DRAIN_FINDINGS")
+            seen_ids.add(a["id"]); st=a.get("state")
+            if state=="complete":
+                need(set(a)=={"id","issue","state"} and st=="created","REPAIR_DRAIN_FINDINGS")
+            else:
+                need(state=="publishing" and st in ("waiting","created") and
+                     set(a)==({"id","title","body","marker","state"}|({"issue"} if st=="created" else set())),
+                     "REPAIR_DRAIN_FINDINGS")
+                # The durable full finding must be canonical, including its
+                # event-specific digest, even if a later Issue was edited.
+                content(e["event"],a,{"title":a["title"],"body":a["body"]})
             mk="<!-- workflow-finding:"+a["id"]+" -->"
             hits=[(k,i) for k,i in q.issues.items() if mk in (i.get("body") or "")]
-            need(a["issue"]==x["issue"] or len(hits)==1 and hits[0][0]==a["issue"] and
-                 (hits[0][1].get("user") or {}).get("login")==q.project.owner,
-                 "REPAIR_DRAIN_RECEIPT")
+            if st=="waiting":
+                need(not hits,"REPAIR_WAITING_MARKER_EXISTS")
+                continue
+            n=a["issue"]
+            need(type(n) is str and re.fullmatch("[1-9][0-9]*",n) and n not in seen_issues,
+                 "REPAIR_DRAIN_FINDINGS")
+            seen_issues.add(n)
+            # Other complete receipts may need separate history-proven repair.
+            # Publishing created receipts MUST already have a normal durable
+            # head and owner comment, checked together with all heads below.
+            need((state=="complete" and n==x["issue"]) or len(hits)==1 and hits[0][0]==n and
+                 hits[0][1]["number"]==int(n) and (hits[0][1].get("user") or {}).get("login")==q.project.owner
+                 and (state!="publishing" or hits[0][1]["body"].count(mk)==1),"REPAIR_DRAIN_RECEIPT")
+            if state=="publishing":
+                need(n in q.board["heads"] and n in q.rows,"REPAIR_PUBLISHING_CREATED_HEAD")
+                i=hits[0][1]
+                content(e["event"],a,i)
+                # A normal head may have advanced to screen/research/worker
+                # or a terminal state. Its original discovery intake must
+                # remain a unique, exact owner record for this finding.
+                from .issue_store import decode
+                intake=[]
+                for note in i["notes"]:
+                    if (note.get("user") or {}).get("login")==q.project.owner and note["body"].startswith(q.project.record_marker):
+                        row=decode(note["body"],q.project)
+                        if row.get("event")=="intake":
+                            intake.append(row)
+                need(len(intake)==1 and intake[0].get("role")=="screen" and intake[0].get("state")=="discovered"
+                     and intake[0].get("thread") is None and intake[0].get("issue")==n
+                     and intake[0].get("job")=="intake-"+a["id"] and intake[0].get("finding_id")==a["id"]
+                     and intake[0].get("inspection_event")==e["event"] and
+                     type(intake[0].get("seq")) is int and 0<intake[0]["seq"]<=q.rows[n]["seq"],
+                     "REPAIR_PUBLISHING_INTAKE")
     for n,h in q.board["heads"].items():
         links=[c for c in q.issues[n]["notes"] if (c.get("user") or {}).get("login")==q.project.owner
                and sha(c["body"].encode())==h]

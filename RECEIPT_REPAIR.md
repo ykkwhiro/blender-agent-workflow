@@ -6,7 +6,10 @@ are unaffected. A completed finding without a head blocks normal tick and
 is hidden from comparison/claim until repaired.
 
 1. Stop the launcher and all previous senders; confirm no active jobs,
-   reservations, publishing events or pending quality/comment work.
+   reservations, uncertain publication POSTs or pending quality/comment work.
+   A stopped publishing event may retain canonical waiting findings with
+   no remote marker and created receipts with exact unique owner markers,
+   durable heads and unique owner discovery-intake receipts matching the original finding; these events are verified and preserved.
 2. Pin the current state ref and sequence using the authenticated store.
 3. For one affected Issue, run a read-only plan:
    `python -m studio.dispatch repair-created --config PRIVATE.json` with JSON
@@ -26,7 +29,7 @@ is hidden from comparison/claim until repaired.
 
 The complete historical chain must be readable, with contiguous sequences and the canonical initialization root (seq 0; truncated or seq1-root ledgers are not accepted); a verified historical
 waiting → posting → created → complete sequence for the same inspection
-actor/job and exact content ID is mandatory, each terminal event must have valid compact created receipts, any other pending record must match an owner comment and current head, no review-wait may remain, and the target Issue must have
+actor/job and exact content ID is mandatory, each terminal event must have valid compact created receipts, each paused publishing event must have only canonical waiting/created findings (no posting, no waiting marker, and every created receipt already has a verified head/owner comment and exact original-content/intake linkage), any other pending record must match an owner comment and current head, no review-wait may remain, and the target Issue must have
 never had a head or pending record. No caller-provided history is trusted.
 The command may be slow on long chains; it intentionally fails closed if
 history cannot be fetched. A private owner directly editing Issues during
