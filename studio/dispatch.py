@@ -21,6 +21,7 @@ from adapters import dynamic_vertices as dynamic
 
 DEFAULT = load()
 ROLE = {"discovered": "research", "ready": "worker", "review_wait": "review"}
+READ_ONLY_ADMISSION_ROLES = {"inspection", "screen", "research"}
 ACTIONS = [
     "capabilities",
     "queue",
@@ -438,7 +439,9 @@ class Queue:
             )
         return out
 
-    def status(self):
+    def status(self, allowed_roles=None):
+        eligible = self.eligible if allowed_roles is None else [o for o in self.eligible if o["role"] in allowed_roles]
+        blocked = self.legacy or self.missing or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered")
         jobs = []
         quality_rows=[r for r in self.rows.values() if r.get("quality_receipt") and r.get("state") in ("assigned","running","reviewed","held")]
         evidence=max(quality_rows,key=lambda r:r["seq"]) if quality_rows else None
@@ -471,8 +474,9 @@ class Queue:
             "active": jobs[0] if len(jobs) == 1 else None,
             "active_jobs": jobs,
             "status": "needs_repair" if self.missing or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered") else "migration_required" if self.legacy
-                      else "available" if self.eligible else "busy" if jobs else "idle",
-            "next": None if self.legacy or self.missing or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered") or not self.eligible else self.eligible[0],
+                      else "available" if eligible else "busy" if jobs else "idle",
+            "next": None if blocked or not eligible else eligible[0],
+            **({"allowed_roles": sorted(allowed_roles), "normal_next": None if blocked or not self.eligible else self.eligible[0]} if allowed_roles is not None else {}),
             "queue": self.options,
             **({"inspection_events":list(self.inspections.values()),"outbox":self.outbox_status} if self.project.workflow else {}),
             "blocked": self.blocked,
@@ -622,8 +626,19 @@ class Queue:
         raise ValueError("INELIGIBLE_WORKER")
 
     def handle(self, cmd, x):
+        allowed_roles = None
+        if "allowed_roles" in x:
+            roles = x["allowed_roles"]
+            need(cmd in ("queue", "tick") and set(x) == {"allowed_roles"},
+                 "ROLE_FILTER_ACTION")
+            need(type(roles) is list and roles and all(type(r) is str and
+                 r in READ_ONLY_ADMISSION_ROLES and r in self.project.roles for r in roles)
+                 and len(set(roles)) == len(roles), "ROLE_FILTER")
+            need(not self.research_only or roles == ["research"], "RESEARCH_ONLY")
+            allowed_roles = set(roles)
+        eligible = self.eligible if allowed_roles is None else [o for o in self.eligible if o["role"] in allowed_roles]
         if cmd == "queue":
-            out = self.status()
+            out = self.status(allowed_roles)
             if out["next"] and out["next"]["role"] == "inspection":
                 changes, _ = inspection_flow.replacements(self, out["next"]["event"])
                 if out["next"]["event"] in changes:
@@ -677,18 +692,18 @@ class Queue:
             if cmd in ("tick", "claim-ready"):
                 if self.outbox_status.get("completed_unregistered"):
                     need(cmd == "tick", "OUTBOX_PENDING")
-                    return self.status()
+                    return self.status(allowed_roles)
                 pending=inspection_flow.next_event(self)
                 # An uncertain external POST always takes precedence; after a
                 # verified Issue, admit one available normal role before making
                 # the next publication. If no role is available, keep publishing.
-                if pending and (self.outbox_status.get("posting") or not self.eligible or not self.board.get("outbox_prefer_claim")):
+                if pending and (self.outbox_status.get("posting") or not eligible or not self.board.get("outbox_prefer_claim")):
                     need(cmd == "tick", "OUTBOX_PENDING")
                     return inspection_flow.publish_next(self,pending)
         if cmd in ("tick", "claim-ready"):
-            if not self.eligible:
-                return self.status()
-            o = option if selection else self.eligible[0]
+            if not eligible:
+                return self.status(allowed_roles)
+            o = option if selection else eligible[0]
             if o["role"]=="inspection":
                 maintenance = inspection_flow.supersede(self, o["event"])
                 if maintenance:
@@ -1036,7 +1051,10 @@ def main():
                    help="trusted project configuration file")
     p.add_argument("--research-only", action="store_true",
                    help="metadata-only research runner; no editing or approval commands")
+    p.add_argument("--allow-role", action="append", metavar="ROLE",
+                   help="temporary queue/tick admission allowlist; repeat for inspection, screen, research (never worker/review)")
     a = p.parse_args()
+    need(a.allow_role is None or a.action in ("queue", "tick"), "ROLE_FILTER_ACTION")
     if a.action == "capabilities":
         return describe(load(a.config))
     readonly = a.action in ("queue", "check")
@@ -1047,6 +1065,7 @@ def main():
         else json.load(sys.stdin, object_pairs_hook=unique)
     )
     need(type(x) == dict, "OBJECT_REQUIRED")
+    if a.allow_role is not None: x = {"allowed_roles": a.allow_role}
     return Queue(GitHub(a.live and not readonly, load(a.config)),
                  research_only=a.research_only).handle(a.action, x)
 

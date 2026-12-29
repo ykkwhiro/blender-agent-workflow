@@ -48,3 +48,23 @@ connector. All actual AI commands and credentials are operator-provided.
 read the actual confirmed job, thread, grant and config over stdin and return
 one callback payload. Uncertain callbacks stop the host. Optional
 runtime inventory feeds the read-only monitoring service. See [MONITOR.md](MONITOR.md).
+
+### Temporary read-only admission with editing paused
+
+Pass repeated `--allow-role ROLE` flags to `queue` and `tick` to select the
+first normally eligible work item among **inspection**, **screen**, and
+**research**. The argument order does not change priority or FIFO order.
+
+```sh
+python -m studio.dispatch queue --config PROJECT.json --allow-role inspection --allow-role screen --allow-role research
+python -m studio.dispatch tick --live --config PROJECT.json --allow-role inspection --allow-role screen --allow-role research
+```
+
+Filtered status reports `allowed_roles` and `normal_next`. No eligible
+allowed role means no new worker/review claim. The ordinary publication,
+recovery, supersession, role/total capacity and comparison rules still apply.
+An outbox publication may occur instead of a launch. This does not stop an
+already assigned/running job, change ticket content/hold labels to pause editing, alter existing
+reservations, or create a durable pause. Normal claim/publication records
+are still written. Without the flags, the normal unfiltered order resumes.
+Unknown, duplicate, empty and edit-capable role values are rejected.
