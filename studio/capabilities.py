@@ -97,7 +97,11 @@ def describe(project):
         out["capabilities"]["ticket_intake"]={"status":"available","entry":"inspection finish → durable Issue outbox","basis_events":True}
         out["capabilities"]["deduplication"]={"status":"available","entry":"screen finish","requires":["independent low-cost screen adapter","exact comparison snapshot"],"outcomes":["new","duplicate","recurrence","held"]}
         out["capabilities"]["quality_gate"]={"status":"available","entry":"review claim/start/pass","requires":["trusted exact basis/candidate renders","reference SHA256","receipt SHA256"],"render_adapter":"configured static argv" if project.cfg.get("quality_v1",{}).get("adapter") else "built-in named scenes"}
-        out["installation"]["verify"].append("python tests/workflow_test.py")
+        out["capabilities"]["scoped_research_comparison"]={
+            "status":"available","entry":"research claim/start/finish",
+            "requires":["independent screen receipt","fixed dependency guard","V3 complete consulted Issue attestation only for relaxed finish"],
+            "limits":"Only verified unrelated screen-to-duplicate transitions with unchanged Issue sources. Shared Issue reference parser + explicit consulted set; ambiguous/foreign/unknown strict fallback; screen, older guards and legacy research remain strict."}
+        out["installation"]["verify"] += ["python tests/workflow_test.py","python tests/research_guard_references_test.py","python tests/research_guard_rehearsal_test.py","python tests/research_guard_test.py"]
     if project.cfg.get("quality_v1"):
         out["capabilities"]["async_quality_capture"]={
             "status":"available" if project.cfg.get("quality_async_v1") else "optional",

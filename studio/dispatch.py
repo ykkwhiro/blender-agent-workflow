@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from . import basis, controller, screening, inspection_flow, durable
+from . import basis, controller, screening, inspection_flow, durable, research_guard
 from .api import data, need, sha, unique
 from .intake import text
 from .issue_store import GitHub, encode, read_records
@@ -429,16 +429,21 @@ class Queue:
             order = list(
                 dict.fromkeys(related + [c["id"][len(self.project.ticket_prefix):] for c in comp["candidates"][:6]])
             )
+            dependency_contract=research_guard.contract(r)
+            if dependency_contract:
+                order=dependency_contract["presented"]
             out.update(
                 screen_match=r.get("match"), screen_related=r.get("related"),
                 prior_plan=r.get("prior_plan"),
                 prior_basis=r.get("prior_basis"),
-                comparison=comp["snapshot"],
+                comparison=r["comparison"] if dependency_contract else comp["snapshot"],
                 comparison_candidates=comp["candidates"] if r["role"]=="screen" else [],
                 compare_issues={
                     k: self.info[k]["title"] for k in order if k in self.info and k != n and k not in self.outbox_hidden
                 },
             )
+            if dependency_contract:
+                out["research_dependency_contract"]=dependency_contract
         return out
 
     def status(self, allowed_roles=None):
@@ -586,6 +591,7 @@ class Queue:
         } | reply
 
     def end(self, r, state, event):
+        if r.get("role")=="research":r.pop("research_guard",None)
         del self.board["active"][r["job"]]
         retain=self.project.component and state=="review_wait"
         r.update(state=state, resources=r.get("resources",[]) if retain else [], released=not retain)
@@ -788,7 +794,11 @@ class Queue:
                     # arrivals compare against this issue; existing target/
                     # state changes still invalidate the original snapshot.
                     r["comparison_issues"]=sorted((k for k in self.info if k!=n and k not in self.outbox_hidden),key=int)
-                r["comparison"] = self.research(n,r.get("comparison_issues"))[2]["snapshot"]
+                comp=self.research(n,r.get("comparison_issues"))[2]
+                r["comparison"]=comp["snapshot"]
+                if r["role"]=="research":
+                    guard=research_guard.capture(self,r,comp)
+                    if guard:r["research_guard"]=guard
             reply = self.quality_reply(r)
             if selection:
                 r["selection"] = reply["selection"] = selection
@@ -858,8 +868,10 @@ class Queue:
         if cmd in ("resume", "start"):
             need(r["state"] == "assigned", "ALREADY_STARTED")
             if r["role"] in ("research","screen"):
-                if self.research(n,r.get("comparison_issues"))[2]["snapshot"] != r["comparison"]:
-                    r["reason"] = "Comparison set changed before research started."
+                comp=self.research(n,r.get("comparison_issues"))[2]
+                valid,_=research_guard.validate(self,r,comp) if r["role"]=="research" else (comp["snapshot"]==r["comparison"],[])
+                if not valid:
+                    r["reason"] = "Comparison set or related research evidence changed before research started."
                     return self.end(r, "discovered", "stale_comparison")
             if cmd == "resume":
                 if r.get("quality_pending"):need(x.get("capture_stopped") is True,"CONFIRM_QUALITY_CAPTURE_STOPPED")
@@ -991,9 +1003,21 @@ class Queue:
     def prepared(self, r, x):
         view, item, comp = self.research(r["issue"],r.get("comparison_issues"))
         need(x["comparison"] == r["comparison"], "RECHECK_DUPLICATES")
-        if comp["snapshot"] != r["comparison"]:
-            r["reason"] = "Comparison set changed; revalidation required."
+        valid,changes=research_guard.validate(self,r,comp)
+        relaxed=comp["snapshot"]!=r["comparison"]
+        contract=research_guard.contract(r)
+        if not valid or (relaxed and not research_guard.attested(self,r,x)):
+            r["reason"] = "Comparison set or related research evidence changed; revalidation required."
             return self.end(r, "discovered", "stale_comparison")
+        if relaxed:
+            # A second complete authenticated observation protects the
+            # relaxed path against out-of-band Issue edits during validation.
+            # The normal state-ref CAS still protects concurrent durable writers.
+            ref,board,issues=self.store.snapshot()
+            need((ref,board,issues)==(self.rev,self.board,self.issues),"SNAPSHOT_CHANGED")
+            r["research_comparison_validation"]={"original":r["comparison"],"current":comp["snapshot"],
+                "dependency_sha256":contract["sha256"],"unrelated_duplicates":changes,
+                "consulted_issues":sorted(x["research_dependency_attestation"]["consulted_issues"],key=int)}
         if x["verdict"] == "hold":
             r.update(researcher=r["thread"], reason=text(x["reason"]))
             return self.end(r, "held", "finish")
