@@ -47,6 +47,8 @@ with (root/"lock").open("a") as lock:
             assert db["commits"][p]["parents"]==[db["refs"][n]]
         db["refs"][n]=p;reply({"object":{"sha":p}},True)
     if path=="issues" and method=="POST":
+        if (root/"fail-before-issue").exists():
+            (root/"fail-before-issue").unlink();sys.exit(1)
         n=str(max(map(int,db["issues"]),default=0)+1)
         row={"number":int(n),"title":payload["title"],"body":payload["body"],"state":"open",
              "locked":False,"assignees":[],"labels":[],"comments":0,"notes":[],"user":owner}
@@ -55,6 +57,8 @@ with (root/"lock").open("a") as lock:
             (root/"lose-issue-ack").unlink();(root/"db").write_text(json.dumps(db));sys.exit(1)
         reply(row,True)
     if path.startswith("issues/") and path.endswith("/comments") and method=="POST":
+        if (root/"fail-before-comment").exists():
+            (root/"fail-before-comment").unlink();sys.exit(1)
         n=path.split("/")[1];i=db["issues"][n];i["comments"]+=1
         c={"id":int(n)*1000000+i["comments"],"user":owner,"issue_url":"issues/"+n,"body":payload["body"]}
         i["notes"].append(c);reply(c,True)

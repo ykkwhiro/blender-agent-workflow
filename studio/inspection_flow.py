@@ -90,20 +90,85 @@ def callback(q,r,cmd,x):
     r.update(state="publishing" if rows else "complete",findings=rows)
     return commit(q,r,dict(released=True,poll=True))
 
+def markers(q,f):
+    marker=f.get("marker","<!-- workflow-finding:"+f["id"]+" -->")
+    return [(n,i) for n,i in q.issues.items() if marker in (i.get("body") or "")]
+
+def next_event(q):
+    """One publication stream; uncertain POST has priority over all claims."""
+    publishing=[r for r in q.inspections.values() if r["state"]=="publishing"]
+    pending=[r for r in publishing if any(f["state"]=="posting" for f in r["findings"])]
+    need(sum(f["state"]=="posting" for r in publishing for f in r["findings"])<=1,"MULTIPLE_PENDING_ISSUE_POSTS")
+    return min(pending or publishing,key=lambda r:(r.get("seq",0),r["event"]),default=None)
+
+def publication_state(q):
+    """Unconfirmed generated tickets are not claimable or comparison targets."""
+    hidden=set();waiting=posting=created=unregistered=0;hard_block=False
+    for r in q.inspections.values():
+        if r["state"]!="publishing":continue
+        for f in r["findings"]:
+            state=f["state"]
+            if state=="created":
+                created+=1
+                if f["issue"] not in q.board["heads"]:
+                    unregistered+=1;hidden.add(f["issue"])
+                continue
+            if state=="waiting":waiting+=1
+            elif state=="posting":posting+=1
+            else:raise ValueError("FINDING_STATE")
+            hits=markers(q,f)
+            hidden.update(n for n,_ in hits if n not in q.board["heads"])
+            if state=="posting":
+                hard_block=hard_block or len(hits)!=1 or any(i.get("title")!=f.get("title") or i.get("body")!=f.get("body") or i.get("user",{}).get("login")!=q.project.owner for _,i in hits)
+    # A committed claim never becomes newly hidden; preserve existing head.
+    return hidden,{"publishing":sum(r["state"]=="publishing" for r in q.inspections.values()),"waiting":waiting,"posting":posting,"created":created,"unregistered":unregistered,
+                   "hard_block":hard_block or posting>1,"prefer_claim":bool(q.board.get("outbox_prefer_claim"))}
+
+def register(q,r,f,n,i,*,previously_created=False):
+    """Commit the owner Issue receipt and its formal discovery head together.
+
+    A lost comment acknowledgement uses the existing global pending-comment
+    recovery. If a head already exists (old launcher), never replace it.
+    """
+    need(i.get("user",{}).get("login")==q.project.owner,"FINDING_RECEIPT_CHANGED")
+    if previously_created:
+        need(f["issue"]==n and ("<!-- workflow-finding:"+f["id"]+" -->") in (i.get("body") or ""),"FINDING_RECEIPT_CHANGED")
+    else:
+        need(i["title"]==f["title"] and i["body"]==f["body"],"FINDING_RECEIPT_CHANGED")
+    f.update(state="created",issue=n)
+    q.board["outbox_prefer_claim"]=True
+    if n in q.board["heads"]:
+        return commit(q,r,{"poll":True,"created_issue":n,"registered_issue":n,"head_preserved":True})
+    # Same CAS protects both the created receipt and discover head. The comment
+    # source intentionally excludes existing machine record comments.
+    r["seq"]=q.board["seq"]+1;r["at"]=datetime.now(UTC).isoformat()
+    d=q.info[n]
+    entry=dict(issue=n,job="intake-"+f["id"],role="screen",state="discovered",thread=None,
+               priority=d["priority"],source=d["source"],basis=q.basis,base=q.basis["commit"],
+               finding_id=f["id"],inspection_event=r["event"],released=True)
+    return q.save(entry,"intake",{"poll":True,"created_issue":n,"registered_issue":n})
+
 def publish_next(q,r):
     """Persist a posting intent before calling Issue API. Repair by exact marker.
+
+    One confirmed Issue is registered immediately. An old created receipt
+    without a head is backfilled without posting another Issue.
     Unknown POST outcomes are never retried automatically.
     """
-    f=next((f for f in r["findings"] if f["state"]!="created"),None)
+    f=next((f for f in r["findings"] if f["state"]=="posting"),None)
+    if f is None:
+        old=next((f for f in r["findings"] if f["state"]=="created" and f["issue"] not in q.board["heads"]),None)
+        if old is not None:
+            hits=markers(q,old)
+            need(len(hits)==1 and hits[0][0]==old["issue"],"FINDING_RECEIPT_CHANGED")
+            return register(q,r,old,*hits[0],previously_created=True)
+        f=next((f for f in r["findings"] if f["state"]!="created"),None)
     if f is None:
         r["state"]="complete";r["findings"]=[{k:x[k] for k in ("id","issue","state")} for x in r["findings"]];return commit(q,r,{"poll":True})
-    matches=[(n,i) for n,i in q.issues.items() if f["marker"] in (i.get("body") or "")]
+    matches=markers(q,f)
     need(len(matches)<=1,"DUPLICATE_FINDING_RECEIPT")
     if matches:
-        n,i=matches[0]
-        need(i["title"]==f["title"] and i["body"]==f["body"] and i.get("user",{}).get("login")==q.project.owner,"FINDING_RECEIPT_CHANGED")
-        f.update(state="created",issue=n)
-        return commit(q,r,{"poll":True,"created_issue":n})
+        return register(q,r,f,*matches[0])
     if f["state"]=="posting":
         return dict(launch=False,run=False,status="needs_repair",reason="issue_create_uncertain; reconcile exact finding marker",finding=f["id"])
     need(f["state"]=="waiting","FINDING_STATE")

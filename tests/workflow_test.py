@@ -13,7 +13,11 @@ class Workflow(BlockTest):
   self.config.write_bytes(data(cfg));self.project=Project(cfg);self.model=ModelBasis(self.project);self.delta=Delta(self.project,self.model)
   db=jsonfile(self.root/"db");db["issues"]={};(self.root/"db").write_bytes(data(db))
  def claim_role(self,role):
-  a=self.cmd("tick");self.assertEqual(a["job"]["role"],role,a)
+  a=self.cmd("tick")
+  for _ in range(60):
+   if a.get("launch"):break
+   self.assertTrue(a.get("poll"),a);a=self.cmd("tick")
+  self.assertEqual(a["job"]["role"],role,a)
   return a
  def start_job(self,a,thread):
   who={"job":a["job_id"],"thread":thread};self.assertTrue(self.cmd("start",who)["run"]);return who
@@ -26,7 +30,6 @@ class Workflow(BlockTest):
   f=dict(title=title,problem="Fixture surface finish too rough in VIEW_A.",reference="Reference image",priority="高")
   self.cmd("finish",who|{"findings":[f,f]})
   self.cmd("tick");created=self.cmd("tick");self.assertTrue(created["created_issue"])
-  self.cmd("tick")
   return created["created_issue"]
  def test_connected_pipeline(self):
   self.assertIsNone(self.cmd("queue")["basis_updated_at"])
@@ -85,15 +88,19 @@ class Workflow(BlockTest):
   self.cmd("finish",who|{"findings":[f,f|{"title":"Same texture defect","reference":"Ref B"}]})
   (self.root/"lose-issue-ack").touch();self.cmd("tick",fail="WRITE_CONFLICT_OR_UNKNOWN")
   self.assertEqual(len(jsonfile(self.root/"db")["issues"]),1)
-  first=self.cmd("tick")["created_issue"];self.cmd("tick");second=self.cmd("tick")["created_issue"];self.cmd("tick")
+  first=self.cmd("tick")["created_issue"]
+  screen=self.claim_role("screen");self.assertEqual(screen["job"]["issue"],first);sw=self.start_job(screen,"screen-first")
+  self.cmd("tick");second=self.cmd("tick")["created_issue"]
   self.assertNotEqual(first,second);self.assertEqual(len(jsonfile(self.root/"db")["issues"]),2)
-  screen=self.claim_role("screen");sw=self.start_job(screen,"screen-first")
-  target=first if screen["job"]["issue"]==second else second
-  self.cmd("finish",sw|dict(comparison=screen["job"]["comparison"],verdict="same",target=target,reason="same open symptom"))
-  canonical=self.claim_role("screen");self.assertEqual(canonical["job"]["issue"],target);cw=self.start_job(canonical,"screen-canonical")
-  self.cmd("finish",cw|dict(comparison=canonical["job"]["comparison"],verdict="different",target=None,reason="canonical open symptom"))
+  self.assertEqual(self.cmd("finish",sw|dict(comparison=screen["job"]["comparison"],verdict="different",target=None,reason="first registered canonical"))["state"],"screened")
+  research=self.claim_role("research");self.assertEqual(research["job"]["issue"],first)
+  duplicate=self.claim_role("screen");self.assertEqual(duplicate["job"]["issue"],second);dw=self.start_job(duplicate,"screen-second")
+  self.cmd("finish",dw|dict(comparison=duplicate["job"]["comparison"],verdict="same",target=first,reason="same open symptom"))
+  # The duplicate state of a known comparison target did change. Recheck
+  # rather than using stale research input, with evidence linked to canonical.
+  start=self.cmd("start",dict(job=research["job_id"],thread="research-old"));self.assertEqual(start["event"],"stale_comparison")
   r=self.claim_role("research")
   self.assertEqual(len(r["job"]["input_data"]["duplicate_findings"]),1)
-  self.assertEqual(r["job"]["issue"],target)
+  self.assertEqual(r["job"]["issue"],first)
   print("PASS lost Issue POST receipt recovered without repeat, open duplicate linked to canonical research")
 if __name__=="__main__":unittest.main(defaultTest=["Workflow.test_connected_pipeline","Workflow.test_duplicate_lost_ack","Workflow.test_migration"],verbosity=2)

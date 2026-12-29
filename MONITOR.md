@@ -129,3 +129,19 @@ heartbeatを生成するものではありません。
 調査役へ渡して原因を調べ、notificationsで通知の重複を抑制します。
 監視自身はその調査役の起動、制御修復、予約解放を行いません。
 生の出力を公開repoへ記録しないでください。
+
+
+## Streaming inspection publication
+
+The same verified queue status includes `outbox` and monitor metrics expose
+the same counts: publishing batches, findings waiting/posting/created and
+legacy created receipts not yet registered as durable heads. A confirmed
+individual receipt can be screened/researched and assigned before its
+batch completes. The scheduler alternates a downstream admission and a
+publication step when feasible; eligible work and publication can coexist.
+A posting record whose exact owner Issue is already present is normal
+reconciliation (info), not an indication to blindly retry. Missing,
+conflicting or multiple uncertain posting receipts require repair and
+suppress new claims. An unposted formal discovery comment continues to
+use the existing pending-receipt safety stop. The monitor never creates
+or reposts an Issue.

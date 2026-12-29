@@ -379,10 +379,11 @@ def assess(project, payload, *, now=None):
                                           for r in project.roles}
         stats["nominal_free_total"] = max(0, project.total_limit - len(active))
         if project.workflow:
+            stats["outbox"]=status.get("outbox",{})
             stats["inspection_events"]=[{k:r.get(k) for k in ("event","basis","perspective","state","thread","job","reason")} for r in queue.inspections.values()]
             for r in queue.inspections.values():
                 if any(f["state"]=="posting" for f in r["findings"]):
-                    add("ISSUE_CREATION_PENDING",r["event"],"warning","Inspection finding Issue publication requires receipt reconciliation.",{"event":r["event"]},"Find the exact marker; never blindly repeat the POST.")
+                    add("ISSUE_CREATION_PENDING",r["event"],"warning" if stats["outbox"].get("hard_block") else "info","Inspection finding Issue publication requires receipt reconciliation.",{"event":r["event"]},"Find the exact marker; never blindly repeat the POST.")
         stats["jobs"] = []
         stats["reservations"] = []
         reserved_rows = [r for r in queue.rows.values() if project.component

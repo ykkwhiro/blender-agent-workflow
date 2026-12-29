@@ -93,7 +93,41 @@ previous sender stopped and no Issue exists can explicitly retry that event.
 Screen receives the actual comparison candidates and snapshot, returns
 `{comparison,verdict:"same"|"different"|"uncertain",target,reason}`.
 Same unresolved symptom links to the canonical Issue; its research payload
-includes duplicate evidence. Same reviewed/closed symptom is recurrence and
+includes duplicate evidence.
+
+### Streaming the inspection outbox
+
+An owner-authenticated finding Issue is registered as a durable discovery
+head in the same CAS transition that marks the finding created. It can be
+screened, investigated and assigned independently of the rest of that
+inspection batch. After a verified registration, the dispatcher admits
+one available downstream role (review/worker, then research, then screening)
+before advancing the next publication step. Priority ranking within each
+role and all reservation/capacity constraints remain unchanged. If no
+role is eligible, publication continues. A pending uncertain Issue POST
+always takes precedence over claims; absent or conflicting marker evidence
+requires explicit reconciliation and is never blindly reposted. The same
+canonical pending-comment recovery protects formal discovery heads.
+
+New screen/research claims freeze the currently confirmed comparison
+cohort. Later findings compare against already registered tickets, but
+their addition alone does not invalidate an in-flight comparison. Changes
+to the existing cohort, an existing target's duplicate/resolved state,
+or a new working basis still require revalidation. Existing active claims
+without a frozen cohort retain their prior validation behavior.
+
+Older publishing events may already contain created receipts without
+formal heads. The dispatcher safely backfills these one at a time from
+the exact finding marker and owner; existing heads are never overwritten.
+Previously completed historical events retain their existing issue/claim
+behavior. No state reset or configuration identity change is required,
+but stop/drain the old writer before switching code versions. Do not
+manually edit queue state.
+
+Verify with `python tests/streaming_intake_test.py` and the workflow
+regression. Fixtures use only a fake GitHub remote and generated local
+Blender scenes.
+ Same reviewed/closed symptom is recurrence and
 receives new investigation on the latest basis. Different is new; uncertain
 is held. Research only writes reference/method/operation_types/scope (and
 vertex_request when required); it must not repeat the duplicate decision.

@@ -215,6 +215,7 @@ class Queue:
                     need(not self.conflict(resources),"RESERVATION_OVERLAP")
                     self.reserved.update({x:n for x in resources})
         self.info = {n: discovery(i, project) for n, i in self.issues.items()}
+        self.outbox_hidden,self.outbox_status=inspection_flow.publication_state(self) if project.workflow else (set(),{})
         self.options = []
         self.blocked = {}
         seen = {}
@@ -223,7 +224,7 @@ class Queue:
             d = self.info[n]
             r = self.rows.get(n, {})
             state = r.get("state", "discovered")
-            reason = d["blocked"]
+            reason = d["blocked"] or ("inspection_receipt_pending" if n in self.outbox_hidden else None)
             if n not in self.rows and any(
                 (c.get("user") or {}).get("login") == project.owner
                 and c["body"].startswith(project.record_marker)
@@ -277,9 +278,16 @@ class Queue:
         self.ready_count = sum(o["role"] == "worker" for o in self.options)
         self.eligible = admit(project, self.options, self.active_rows.values(),
                               self.ready_count, role="research" if research_only else None)
+        if self.outbox_status.get("hard_block"):self.eligible=[]
+        elif self.outbox_status.get("publishing") and self.board.get("outbox_prefer_claim"):
+            # One pipeline admission after each receipt. Keep priority ranking
+            # within a role, but fill an available edit/review lane before
+            # opening another screen; downstream research gets next chance.
+            depth={"review":0,"worker":1,"research":2,"screen":3,"inspection":4}
+            self.eligible.sort(key=lambda o:depth[o["role"]])
 
 
-    def research(self, n):
+    def research(self, n, cohort=None):
         d = self.info[n]
         r = description(n, d, self.project)
         g = {"seq": int(n), "tip": self.basis["commit"], "rows": {}}
@@ -294,7 +302,7 @@ class Queue:
             | {"reference": d["reference"], "priority": d["priority"]},
         )
         for k, v in self.info.items():
-            if k != n:
+            if k != n and k not in self.outbox_hidden and (cohort is None or k in cohort):
                 g["rows"][self.project.ticket(k)] = description(k, v, self.project) | {
                     "state": "resolved" if v["blocked"] == "closed" or self.project.workflow and self.rows.get(k,{}).get("state")=="reviewed" else "duplicate" if self.project.workflow and self.rows.get(k,{}).get("state")=="duplicate" else "external_hold" if self.project.workflow and v["blocked"] else "research_wait"
                 }
@@ -396,7 +404,7 @@ class Queue:
             out["pass_fields"] = ["base", "candidate"]
             out["branch"] = r["candidate"]["branch"] if r.get("candidate") else None
         if r["role"] in ("research","screen"):
-            _, _, comp = self.research(n)
+            _, _, comp = self.research(n,r.get("comparison_issues"))
             related = re.findall(
                 r"#([0-9]+)", self.issues[n]["body"] + " " + self.info[n]["latest"]
             )
@@ -410,7 +418,7 @@ class Queue:
                 comparison=comp["snapshot"],
                 comparison_candidates=comp["candidates"] if r["role"]=="screen" else [],
                 compare_issues={
-                    k: self.info[k]["title"] for k in order if k in self.info and k != n
+                    k: self.info[k]["title"] for k in order if k in self.info and k != n and k not in self.outbox_hidden
                 },
             )
         return out
@@ -446,11 +454,11 @@ class Queue:
             "launch": False, "run": False,
             "active": jobs[0] if len(jobs) == 1 else None,
             "active_jobs": jobs,
-            "status": "needs_repair" if self.missing else "migration_required" if self.legacy
+            "status": "needs_repair" if self.missing or self.outbox_status.get("hard_block") else "migration_required" if self.legacy
                       else "available" if self.eligible else "busy" if jobs else "idle",
-            "next": None if self.legacy or self.missing or not self.eligible else self.eligible[0],
+            "next": None if self.legacy or self.missing or self.outbox_status.get("hard_block") or not self.eligible else self.eligible[0],
             "queue": self.options,
-            **({"inspection_events":list(self.inspections.values())} if self.project.workflow else {}),
+            **({"inspection_events":list(self.inspections.values()),"outbox":self.outbox_status} if self.project.workflow else {}),
             "blocked": self.blocked,
             "records": {n: {k: r.get(k) for k in ("seq", "state", "event", "job",
                          "role", "reason", "verdict","match","related","screen_actor")} for n, r in self.rows.items()},
@@ -488,7 +496,7 @@ class Queue:
         b["heads"][n] = sha(body.encode())
         b["pending"] = {"issue": n, "body": body}
         self.store.authorize()
-        if event in ("claim", "start", "extend", "resume", "finish"):
+        if event in ("claim", "start", "extend", "resume", "finish","intake"):
             self.store.verify_input(n, self.issues[n], r["basis"] if self.project.component and r["role"]=="worker" else self.basis, metadata_only=r["role"] in ("research","screen"))
         if r.get("candidate") and (r["state"] in ("review_wait", "reviewed")
                 or r.get("role") == "review" and event in ("claim", "start", "resume")):
@@ -558,12 +566,17 @@ class Queue:
             if x.get("job") in self.active_rows and self.active_rows[x["job"]]["role"]=="inspection":
                 return inspection_flow.callback(self,self.active_rows[x["job"]],cmd,x)
             if cmd=="tick":
-                pending=next((r for r in self.inspections.values() if r["state"]=="publishing"),None)
-                if pending:return inspection_flow.publish_next(self,pending)
+                pending=inspection_flow.next_event(self)
+                # An uncertain external POST always takes precedence; after a
+                # verified Issue, admit one available normal role before making
+                # the next publication. If no role is available, keep publishing.
+                if pending and (self.outbox_status.get("posting") or not self.eligible or not self.board.get("outbox_prefer_claim")):
+                    return inspection_flow.publish_next(self,pending)
         if cmd == "tick":
             if not self.eligible:
                 return self.status()
             o = self.eligible[0]
+            if self.project.workflow and self.board.get("outbox_prefer_claim"):self.board["outbox_prefer_claim"]=False
             n = o["issue"]
             if o["role"]=="inspection":return inspection_flow.claim(self,self.inspections[o["event"]])
             old = self.rows.get(n, {})
@@ -604,7 +617,12 @@ class Queue:
                 self.store.authorize();self.store.verify_candidate(r["candidate"],self.basis)
                 r["quality_receipt"]=self.store.quality_capture(r["job"],self.basis,r["candidate"])
             if r["role"] in ("research","screen"):
-                r["comparison"] = self.research(n)[2]["snapshot"]
+                if self.project.workflow:
+                    # Freeze the already-confirmed comparison cohort. Later
+                    # arrivals compare against this issue; existing target/
+                    # state changes still invalidate the original snapshot.
+                    r["comparison_issues"]=sorted((k for k in self.info if k!=n and k not in self.outbox_hidden),key=int)
+                r["comparison"] = self.research(n,r.get("comparison_issues"))[2]["snapshot"]
             return self.save(r, "claim", {"launch": True, "job": self.job(r)})
         if cmd == "retry":
             n = str(x["issue"])
@@ -670,7 +688,7 @@ class Queue:
         if cmd in ("resume", "start"):
             need(r["state"] == "assigned", "ALREADY_STARTED")
             if r["role"] in ("research","screen"):
-                if self.research(n)[2]["snapshot"] != r["comparison"]:
+                if self.research(n,r.get("comparison_issues"))[2]["snapshot"] != r["comparison"]:
                     r["reason"] = "Comparison set changed before research started."
                     return self.end(r, "discovered", "stale_comparison")
             if cmd == "resume":
@@ -783,7 +801,7 @@ class Queue:
         return self.end(r, "reviewed" if r["verdict"] == "pass" else "held", "finish")
 
     def screened(self,r,x):
-        view,item,comp=self.research(r["issue"])
+        view,item,comp=self.research(r["issue"],r.get("comparison_issues"))
         need(x["comparison"]==r["comparison"],"RECHECK_DUPLICATES")
         if comp["snapshot"]!=r["comparison"]:
             r["reason"]="comparison changed; screen again"
@@ -799,7 +817,7 @@ class Queue:
         return self.end(r,state,"finish")
 
     def prepared(self, r, x):
-        view, item, comp = self.research(r["issue"])
+        view, item, comp = self.research(r["issue"],r.get("comparison_issues"))
         need(x["comparison"] == r["comparison"], "RECHECK_DUPLICATES")
         if comp["snapshot"] != r["comparison"]:
             r["reason"] = "Comparison set changed; revalidation required."
