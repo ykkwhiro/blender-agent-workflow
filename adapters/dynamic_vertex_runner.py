@@ -121,7 +121,12 @@ def plan(req,policy,basis):
     weights=[[(g.group,g.weight) for g in m.vertices[i].groups] for i in halo]
     transforms=[[o.name,[list(r) for r in o.matrix_world]] for o in bpy.data.objects if o.data==m]
     key_meta=[(k.name,k.relative_key.name,k.value,k.slider_min,k.slider_max,k.mute,k.vertex_group) for k in typed.shape_chain(m)]
-    dep=sha(data([topology,[fingerprint(x[halo]) for x in xyz],attrs,weights,transforms,key_meta]))
+    payload=[topology,[fingerprint(x[halo]) for x in xyz],attrs,weights,transforms,key_meta]
+    if bpy.data.armatures or bpy.data.actions:
+        from adapters import rig_protection
+        need(req["type"]=="mesh_vertex","RIG_TYPED_VERTEX_ONLY")
+        payload += [rig_protection.signature(blocks.graph()[0]),blocks.external_guard()]
+    dep=sha(data(payload))
     return dict(version=1,basis=basis,request=req,topology=topology,halo=halo,dependency=dep,clearance_mm=clearance),spec,get,m
 def operations(p,desired,spec,get,policy):
     need(type(desired) is list and desired and len(desired)<=len(p["request"]["indices"]),"DYNAMIC_OPERATIONS")

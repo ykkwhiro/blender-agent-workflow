@@ -240,6 +240,14 @@ def main():
                  bpy.utils.blend_paths(absolute=False,packed=False,local=False)),
          "RELATIVE_EXTERNAL_ASSET_UNSUPPORTED")
     args=json.loads(Path(sys.argv[sys.argv.index("--")+1]).read_text())
+    # Rigged files use the dynamic mesh writer or native material-only
+    # transaction. Other typed writers do not have a complete rig audit.
+    if bpy.data.armatures or bpy.data.actions:
+        targets=([args["resources"][op["resource"]]["type"] for op in args.get("operations",[])]
+                 if args["action"]=="apply" else
+                 [args["resources"][k]["type"] for k in args.get("allowed",[])])
+        if args["action"] in {"apply","block_extract"}:
+            need(targets and set(targets)=={"material"},"RIG_TYPED_MATERIAL_ONLY")
     policy = args.get("geometry_v1")
     if policy:
         import geometry_guard as guard
@@ -260,7 +268,8 @@ def main():
         worker=args["worker"]
         need(hashlib.sha256(Path(worker).read_bytes()).hexdigest()==args["worker_sha256"],"WORKER_HASH")
         bpy.ops.wm.open_mainfile(filepath=worker,load_ui=False,use_scripts=False)
-        need(not bpy.data.libraries and not bpy.utils.blend_paths(absolute=False,packed=False,local=False),"BLOCK_EXTERNAL_REFERENCE")
+        if bpy.data.armatures or bpy.data.actions:blocks.external_guard()
+        else:need(not bpy.data.libraries and not bpy.utils.blend_paths(absolute=False,packed=False,local=False),"BLOCK_EXTERNAL_REFERENCE")
         need(blocks.model_signature(excluded)==protected,"BLOCK_OUTSIDE_SCOPE_CHANGE")
         edited=inspect(args["resources"])
         for k in result:

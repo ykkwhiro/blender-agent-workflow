@@ -101,6 +101,7 @@ def read(path, name):
     bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=False)
     need(not bpy.data.libraries and not any(not Path(p).is_absolute() for p in
          bpy.utils.blend_paths(absolute=False, packed=False, local=False)), 'EXTERNAL_DEPENDENCY')
+    need(not bpy.data.armatures and not bpy.data.actions, 'RIG_LEGACY_MESH_TEXT_UNSUPPORTED')
     m = bpy.data.meshes.get(name)
     need(m is not None and len(bpy.data.meshes) == 1 and len(typed.users(m)) == 1,
          'SINGLE_MESH_REQUIRED')

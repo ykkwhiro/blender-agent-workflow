@@ -17,6 +17,7 @@ def main():
     um,dep=blocks.graph()
     for scope,s in sel.items():
         need(set(s)=={"type","data","groups"} and s["type"] in blocks.TYPES,"BLOCK_SELECTOR")
+        if bpy.data.armatures or bpy.data.actions:need(s["type"]=="material","RIG_TYPED_MATERIAL_ONLY")
         key=scope+":block"
         need(scope not in cfg["scopes"] and key not in cfg["model"]["resources"],"BLOCK_SCOPE_EXISTS")
         obj=blocks.lookup(s)

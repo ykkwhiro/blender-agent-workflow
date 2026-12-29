@@ -216,8 +216,12 @@ def state(spec,um=None,deps=None):
     need(ids==spec["dependencies"],"BLOCK_DEPENDENCY_CHANGED "+ident(obj))
     uv=uv_fingerprint(obj,um,deps)
     need(sorted(uv)==spec["uv_groups"],"BLOCK_UV_GROUP_CHANGED "+ident(obj))
-    return {"guard":sha(data([users,[(ident(d),semantic(d)) for d in sorted(ds,key=ident)],uv])),
-            "values":{"0":semantic(obj)}}
+    guard=[users,[(ident(d),semantic(d)) for d in sorted(ds,key=ident)],uv]
+    if bpy_module().data.armatures or bpy_module().data.actions:
+        from adapters import rig_protection
+        need(spec["type"]=="material","RIG_TYPED_MATERIAL_ONLY")
+        guard += [rig_protection.signature(um),external_guard()]
+    return {"guard":sha(data(guard)),"values":{"0":semantic(obj)}}
 def audit_blocks(exclude=()):
     b=bpy_module().data;um,deps=graph();excluded=set(exclude)
     out={}
@@ -306,6 +310,26 @@ def replace(spec,value):
         need(state(spec)["values"]["0"]==value["semantic"],"BLOCK_SEMANTIC_MISMATCH")
     return new
 
+def external_guard():
+    """Weak local append provenance is metadata, not a linked dependency.
+    Blender 4.3 enumerates one path per weak reference. Require an exact
+    multiset match -- any additional genuine reference is rejected.
+    Preserve identity and the original path in the immutable signature.
+    """
+    from collections import Counter
+    bpy=bpy_module();b=bpy.data
+    need(not b.libraries,"BLOCK_EXTERNAL_REFERENCE")
+    paths=bpy.utils.blend_paths(absolute=False,packed=False,local=False)
+    um,_=graph()
+    weak=[]
+    for x in um:
+        w=x.library_weak_reference
+        if w:
+            need(x.library is None and not x.override_library and x.bl_rna.identifier in {"Armature","GeometryNodeTree"},"BLOCK_WEAK_REFERENCE_KIND")
+            weak.append([ident(x),w.filepath,w.id_name])
+    need(Counter(paths)==Counter(v[1] for v in weak),"BLOCK_EXTERNAL_REFERENCE")
+    return sorted(weak)
+
 def model_signature(exclude=()):
     """Immutable data audit independent of a project's vertex adapter.
     Exhaustive native ID graph plus supported geometry/attributes and RNA
@@ -316,8 +340,11 @@ def model_signature(exclude=()):
     b=bpy_module().data
     um,dep=graph()
     allowed={"Object","Material","Curves","WorkSpace","Screen","Image","GeometryNodeTree","ShaderNodeTree","Key","WindowManager","Scene","World","Curve","Mesh","Camera","AreaLight","PointLight","SunLight","SpotLight","Collection"}
+    rigged=any(x.bl_rna.identifier in {"Action","Armature"} for x in um)
+    if rigged:allowed.update(("Action","Armature"))
     need(all(x.bl_rna.identifier in allowed for x in um),"BLOCK_UNSUPPORTED_MODEL_ID "+str(sorted({x.bl_rna.identifier for x in um}-allowed)))
-    need(not b.libraries and not bpy_module().utils.blend_paths(absolute=False,packed=False,local=False),"BLOCK_EXTERNAL_REFERENCE")
+    weak=external_guard() if rigged else []
+    if not rigged:need(not b.libraries and not bpy_module().utils.blend_paths(absolute=False,packed=False,local=False),"BLOCK_EXTERNAL_REFERENCE")
     excluded_hairs={x.split(":",1)[1] for x in exclude if x.startswith("hair_curves:")}
     excluded_objects={x.split(":",1)[1] for x in exclude if x.startswith("object:")}
     meshes={}
@@ -346,7 +373,9 @@ def model_signature(exclude=()):
                      [[c.name,c.type,rna(c)] for c in o.constraints]]
              for o in b.objects if o.name not in excluded_objects}
     # Scene/camera/light metadata retained; UI workspaces/screens are graph-only.
-    return {"blocks":audit_blocks(exclude),
+    from adapters import rig_protection
+    rig = rig_protection.signature(um) if rigged else None
+    return {**({"rig":rig,"weak":weak} if rigged else {}),"blocks":audit_blocks(exclude),
             "graph":sorted([ident(o),sorted(ident(x) for x in users)] for o,users in um.items()),
             "meshes":meshes,"curves":legacy_curves,"hairs":hairs,"objects":objects,
             "lights":{x.name:rna(x,skip=("name",)) for x in b.lights},
