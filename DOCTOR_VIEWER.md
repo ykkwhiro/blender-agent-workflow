@@ -1,8 +1,7 @@
 # Read-only installation doctor and review viewer
 
-Copy this overlay into the generic controller source root. It introduces new
-files only. No project state, ticket writes, provider start or public hosting
-are implied. Keep all input files and report output in a private directory.
+This read-only diagnostic is part of the generic controller. No project
+state changes, ticket writes, provider start or public hosting are implied. Keep all input files and report output in a private directory.
 
 ## Verify installation
 
@@ -23,13 +22,12 @@ inferred from command existence; independently verify with the project's
 authorized neutral rehearsal adapter and actual actor observation. No
 credentials, provider command arguments or local paths are printed.
 
-The doctor separates verified, needs_config, not_connected, unsupported and
-unknown. A capability declaration is not proof of deployment, and the doctor
-does not return ready while real integration remains unverified. The new
-roles should be part of the project capacity and capability contract; the
-doctor checks command presence against that contract. If a later release
-adds render/inspection receipt verification, integrate their validation into
-the doctor rather than treating capability status as proof.
+The doctor separates local preflight from operational readiness. A capability
+declaration is not proof of deployment. Operational readiness requires
+authenticated durable role receipts, trusted actual actor observations, exact
+quality receipts and the configured monitoring/private viewer checks. See
+[Operational readiness evidence](DOCTOR_OPERATIONAL_READINESS.md) for the
+full contract, trust boundary, required evidence, and test commands.
 
 ## Generate private human review snapshot
 

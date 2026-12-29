@@ -54,6 +54,7 @@ billing or real worker launch is implied by installing the code.
 - [Geometry guard and pose capture support](GEOMETRY.md)
 - [Monitoring service and observation contract](MONITOR.md)
 - [Installation doctor and private review viewer](DOCTOR_VIEWER.md)
+- [Operational readiness evidence](DOCTOR_OPERATIONAL_READINESS.md)
 
 Project-specific model quality criteria, real provider commands, inspection
 and reviewer provider integrations, and private viewer access remain explicit
