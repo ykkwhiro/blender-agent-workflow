@@ -517,6 +517,8 @@ class Queue:
         if r.get("candidate") and (r["state"] in ("review_wait", "reviewed")
                 or r.get("role") == "review" and event in ("claim", "start", "resume","quality_ready")):
             self.store.verify_candidate(r["candidate"], self.basis)
+            if self.project.whole(r.get("scope")) and r["state"] in ("review_wait","reviewed"):
+                self.store.delta().verify_whole_texts(self.basis,r["candidate"])
         if r.get("role")=="review" and self.project.cfg.get("quality_v1") and event in ("claim","start","resume","finish","quality_ready"):
             if r.get("quality_pending"):
                 need(event in ("claim","resume") and r["state"]=="assigned" and not r.get("quality_receipt")

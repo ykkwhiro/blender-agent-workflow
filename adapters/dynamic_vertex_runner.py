@@ -126,6 +126,7 @@ def plan(req,policy,basis):
         from adapters import rig_protection
         need(req["type"]=="mesh_vertex","RIG_TYPED_VERTEX_ONLY")
         payload += [rig_protection.signature(blocks.graph()[0]),blocks.external_guard()]
+    if bpy.data.texts:payload.append(blocks.text_signature())
     dep=sha(data(payload))
     return dict(version=1,basis=basis,request=req,topology=topology,halo=halo,dependency=dep,clearance_mm=clearance),spec,get,m
 def operations(p,desired,spec,get,policy):

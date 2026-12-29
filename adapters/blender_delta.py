@@ -107,6 +107,15 @@ class Delta:
         self.model.verify_file(pointer)
         if operations is None: self._state_cache[key]=deepcopy(out)
         return out
+    def verify_whole_texts(self, basis, candidate):
+        """Bind hybrid whole-file edits to the immutable input, even without geometry_v1."""
+        def fingerprint(pointer):
+            self.model.verify_file(pointer)
+            value=self._invoke(self.model.path(pointer),texts=True)
+            self.model.verify_file(pointer)
+            return value
+        need(fingerprint(basis)==fingerprint(candidate),"BLOCK_TEXT_CHANGED")
+
     def whole_guard(self, pointer):
         need(self.project.hybrid and "geometry_v1" in self.project.model,"NO_GUARD")
         self.model.verify_file(pointer)
@@ -114,7 +123,7 @@ class Delta:
         self.model.verify_file(pointer)
         return guard
 
-    def _invoke(self,path,operations=None,output=None,*,capture=False,block_extract=None,comparison_base=None):
+    def _invoke(self,path,operations=None,output=None,*,capture=False,texts=False,block_extract=None,comparison_base=None):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             args={"action":"inspect" if operations is None else "apply","resources":self.resources,
@@ -129,6 +138,7 @@ class Delta:
                 args["geometry_v1"]=dict(policy,protected=getattr(self.model,"protected",policy["protected"]))
                 if capture:
                     args["action"]="exclusive_guard"
+            if texts:args["action"]="text_guard"
             request=root/"request.json"; request.write_bytes(data(args))
             runner=Path(__file__).with_name("blender_delta_runner.py")
             result=subprocess.run(["blender","-b","--disable-autoexec","-t","1",str(path),"--python-exit-code","2","--python",str(runner),"--",str(request)],capture_output=True,text=True,timeout=180)

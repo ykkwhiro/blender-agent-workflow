@@ -240,6 +240,9 @@ def main():
                  bpy.utils.blend_paths(absolute=False,packed=False,local=False)),
          "RELATIVE_EXTERNAL_ASSET_UNSUPPORTED")
     args=json.loads(Path(sys.argv[sys.argv.index("--")+1]).read_text())
+    if args["action"]=="text_guard":
+        Path(args["receipt"]).write_bytes(data({"state":hashval(blocks.text_signature())}))
+        return
     # Rigged files use the dynamic mesh writer or native material-only
     # transaction. Other typed writers do not have a complete rig audit.
     if bpy.data.armatures or bpy.data.actions:
@@ -255,6 +258,7 @@ def main():
             # Capture only the immutable model under review. Keep topology/halo checks.
             policy["protected"] = guard.fingerprint(guard.signature(args["resources"],dynamic=args.get("dynamic_v1")))
         guard.verify(args["resources"], policy,args.get("dynamic_v1"))
+    if args["action"]=="inspect" and bpy.data.texts:blocks.text_signature()
     if args["action"]=="inspect" and any(s["type"] in blocks.TYPES for s in args["resources"].values()):blocks.model_signature()
     result=inspect(args["resources"])
     if args["action"]=="block_extract":

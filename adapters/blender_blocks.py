@@ -221,6 +221,7 @@ def state(spec,um=None,deps=None):
         from adapters import rig_protection
         need(spec["type"]=="material","RIG_TYPED_MATERIAL_ONLY")
         guard += [rig_protection.signature(um),external_guard()]
+    if bpy_module().data.texts:guard.append(text_signature())
     return {"guard":sha(data(guard)),"values":{"0":semantic(obj)}}
 def audit_blocks(exclude=()):
     b=bpy_module().data;um,deps=graph();excluded=set(exclude)
@@ -330,6 +331,25 @@ def external_guard():
     need(Counter(paths)==Counter(v[1] for v in weak),"BLOCK_EXTERNAL_REFERENCE")
     return sorted(weak)
 
+def text_signature():
+    """Only embedded local Text. Never import, execute, reload or resolve paths.
+
+    Hash the ordered RNA lines without trimming or Unicode normalization.
+    A final newline is an extra empty line. Editor cursor/selection, dirty
+    state and session identifiers are not persistent content.
+    """
+    out={}
+    for t in bpy_module().data.texts:
+        need(t.library is None and not t.override_library and not t.library_weak_reference
+             and not t.is_missing and not t.is_runtime_data and not t.asset_data
+             and t.is_in_memory and not t.filepath and not t.keys(),
+             "BLOCK_UNSUPPORTED_TEXT")
+        need(t.name not in out,"BLOCK_DUPLICATE_TEXT")
+        out[t.name]=sha(data([[line.body for line in t.lines], t.use_module,
+                              t.use_fake_user, t.use_extra_user, t.indentation,
+                              t.is_in_memory, t.filepath]))
+    return out
+
 def model_signature(exclude=()):
     """Immutable data audit independent of a project's vertex adapter.
     Exhaustive native ID graph plus supported geometry/attributes and RNA
@@ -339,7 +359,7 @@ def model_signature(exclude=()):
     from adapters.mesh_text_runner import audit, fingerprint, array, attrs, typed
     b=bpy_module().data
     um,dep=graph()
-    allowed={"Object","Material","Curves","WorkSpace","Screen","Image","GeometryNodeTree","ShaderNodeTree","Key","WindowManager","Scene","World","Curve","Mesh","Camera","AreaLight","PointLight","SunLight","SpotLight","Collection"}
+    allowed={"Text","Object","Material","Curves","WorkSpace","Screen","Image","GeometryNodeTree","ShaderNodeTree","Key","WindowManager","Scene","World","Curve","Mesh","Camera","AreaLight","PointLight","SunLight","SpotLight","Collection"}
     rigged=any(x.bl_rna.identifier in {"Action","Armature"} for x in um)
     if rigged:allowed.update(("Action","Armature"))
     need(all(x.bl_rna.identifier in allowed for x in um),"BLOCK_UNSUPPORTED_MODEL_ID "+str(sorted({x.bl_rna.identifier for x in um}-allowed)))
@@ -375,7 +395,7 @@ def model_signature(exclude=()):
     # Scene/camera/light metadata retained; UI workspaces/screens are graph-only.
     from adapters import rig_protection
     rig = rig_protection.signature(um) if rigged else None
-    return {**({"rig":rig,"weak":weak} if rigged else {}),"blocks":audit_blocks(exclude),
+    return {"texts":text_signature(),**({"rig":rig,"weak":weak} if rigged else {}),"blocks":audit_blocks(exclude),
             "graph":sorted([ident(o),sorted(ident(x) for x in users)] for o,users in um.items()),
             "meshes":meshes,"curves":legacy_curves,"hairs":hairs,"objects":objects,
             "lights":{x.name:rna(x,skip=("name",)) for x in b.lights},
