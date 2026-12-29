@@ -1,0 +1,60 @@
+{
+  "project": "sample-work",
+  "owner": "fixture-owner",
+  "repository": "fixture-owner/private-work-example",
+  "state_ref": "heads/state/sample-workflow",
+  "record_marker": "<!-- sample-workflow:v1 -->",
+  "record_label": "Sample work",
+  "ticket_prefix": "EDIT-",
+  "work_prefix": "work/sample-",
+  "condition_pattern": "VIEW_[A-Z0-9]+|front",
+  "priorities": {
+    "高": 1,
+    "中": 2,
+    "低": 3
+  },
+  "capacity": {
+    "research": 2,
+    "worker": 1,
+    "review": 1
+  },
+  "total_limit": 4,
+  "ready_backlog": 2,
+  "worker_ids": [
+    "worker1"
+  ],
+  "scopes": {
+    "panel_left": [
+      "panel"
+    ],
+    "panel_right": [
+      "panel"
+    ],
+    "finish": [
+      "surface"
+    ],
+    "accessory": [
+      "accessory"
+    ],
+    "lighting": [
+      "lighting"
+    ],
+    "geometry": [
+      "geometry"
+    ],
+    "material": [
+      "material"
+    ]
+  },
+  "model": {
+    "root": "/absolute/private/work",
+    "seed_file": "seed.blend",
+    "candidate_directory": "dispatch-models",
+    "seed": {
+      "commit": "0000000000000000000000000000000000000000",
+      "branch": "candidate/initial",
+      "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "v2_compatible": true
+}

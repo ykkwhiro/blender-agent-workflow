@@ -1,0 +1,84 @@
+"""Machine-readable installation contract; no network or live mutation."""
+from .scheduler import max_effective
+
+
+def describe(project):
+    out = {
+        "contract_version": 1,
+        "component": "blender-production-dispatch",
+        "project": project.project,
+        "configuration": {"repository": project.repository, "state_ref": project.state_ref,
+                          "role_capacity": project.capacity, "ready_backlog": project.ready_backlog,
+                          "scopes": project.scopes, "configured_max": project.total_limit,
+                          "effective_max": max_effective(project),
+                          "model_update_strategy": "whole_blend", "model_lane": ["worker", "review"]},
+        "capabilities": {
+            "ticket_intake": {"status": "available", "entry": "queue", "requires": ["project issue schema"]},
+            "deduplication": {"status": "available", "entry": "research finish", "requires": ["comparison snapshot", "research rationale"]},
+            "role_allocation": {"status": "available", "entry": "tick", "requires": ["trusted launcher", "configured role capacity"]},
+            "research_control": {"status": "available", "entry": "python -m studio.control", "requires": ["authenticated connector", "CAS publication", "verified issue receipt"]},
+            "edit_reservation": {"status": "available", "entry": "start / check / extend", "requires": ["scope groups", "local private model"]},
+            "worker_submission": {"status": "available", "entry": "worker finish", "requires": ["current basis hash", "candidate hash", "evidence"]},
+            "independent_preacceptance_review": {"status": "available", "entry": "review finish", "requires": ["distinct reviewer", "candidate hash", "verdict"]},
+            "whole_blend_promotion": {"status": "available", "entry": "review pass", "requires": ["local private model", "independent pass"]},
+            "component_delta_merge": {"status": "requires_adapter", "reason": "Whole-blend storage adapter cannot merge independently edited components. No multi-editor claims until a compatible adapter and acceptance tests exist."},
+            "parallel_model_edit": {"status": "unsupported", "reason": "Requires component_delta_merge adapter and integration/rebase proof."},
+            "rendering_and_visual_judgment": {"status": "requires_adapter", "reason": "Verified local rendering is available via studio.delta_cli render. Reference views, actual inspection and independent visual judgment are project adapters."},
+            "human_review_ui": {"status": "requires_adapter", "reason": "Consume queue/evidence output in the project's viewer; dispatcher does not host a viewer."}
+        },
+        "installation": {"configuration_required": ["project", "owner", "repository", "state_ref", "record_marker", "record_label", "ticket_prefix", "work_prefix", "condition_pattern", "priorities", "capacity", "total_limit", "ready_backlog", "worker_ids", "scopes", "model"],
+                         "verify": ["python tests/dispatch_test.py", "python tests/dispatch_parallel.py", "python tests/dispatch_parallel_drill.py", "python tests/dispatch_capabilities.py", "python tests/dispatch_drill.py"],
+                         "state": "Read queue and confirm no active jobs before migration; capabilities is a contract, not proof of deployment."}
+    }
+
+    if project.component:
+        out["contract_version"]=2
+        out["configuration"].update(model_update_strategy="typed_blender_v1",
+                                    model_lane=["parallel_disjoint_workers","single_integration_reviewer"])
+        out["capabilities"]["component_delta_merge"]={"status":"available","entry":"worker finish / review claim","requires":["typed proposal","verified base","resource reservation","local immutable model storage","project preflight"]}
+        out["capabilities"]["parallel_model_edit"]={"status":"available","requires":["typed_blender_v1 adapter","nonoverlapping reservations","passing preflight"],"limits":"Existing mesh vertex / relative shape key / float color / stable-ID hair point / independent object location only; arbitrary .blend and topology edits rejected."}
+        out["capabilities"]["whole_blend_promotion"]={"status":"disabled","reason":"Component mode exclusively promotes latest merged candidate."}
+        out["capabilities"]["worker_submission"]={"status":"available","entry":"worker finish","requires":["typed patch","base hash","grant","evidence"]}
+        out["installation"]["verify"].append("python tests/dispatch_delta.py")
+        out["installation"]["preflight"]="python -m studio.delta_cli preflight --config PROJECT.json < basis.json"
+        out["installation"]["state"]="Use separate project state_ref and board; v3 whole-blend history is not migrated implicitly."
+        if "geometry_v1" in project.model:
+            policy = project.model["geometry_v1"]
+            out["capabilities"]["position_delta"] = dict(
+                status="available", entry="studio.delta_cli proposal", type="mesh_vertex",
+                scope=policy["regions"], topology=policy["topology"],
+                limit="fixed ordered indices, relative offsets locked, no independent shape editing",
+                locks="entire region and shared dependency groups", post_save_audit=True)
+        block_types={s["type"] for s in project.model["resources"].values()}.intersection({"material","image","hair_curves","object"})
+        if block_types:
+            out["capabilities"]["data_block_exchange"]=dict(status="available",entry="studio.delta_cli extract / preview; worker finish / review claim",
+                types=sorted(block_types),scope=sorted(k for k,keys in project.scopes.items() if any(project.model["resources"][x]["type"] in block_types for x in keys)),
+                locks="existing material/image ID, transitive immutable shader group and image dependencies, shared UV mesh groups",
+                limits="Existing local material, single packed FILE image, unattached/anchor-preserving Curves, or independent EMPTY/simple MESH object. Shared dependencies immutable; unknown attachments, new linked assets, animated/rigged objects and mixed block/point patches require whole fallback.",
+                post_save_audit=True)
+            out["capabilities"]["parallel_model_edit"]["limits"] += " Native material/image/hair Curves blocks additionally available when configured; shared dependencies/UV are mutually exclusive."
+        if project.model.get("dynamic_v1"):
+            out["capabilities"]["dynamic_vertices"]={"status":"available","entry":"research finish vertex_request / studio.delta_cli dynamic-prepare / proposal / preview","types":["mesh_vertex","shape_key"]+(["color"] if project.model["dynamic_v1"].get("allow_color") else []),"locks":"edited IDs plus finite adjacency halo; all relative key closures share mesh-point locks","fallback":"hold or exclusive whole_blend when attachment relationship is not safely excluded"}
+    if project.hybrid:
+        out["configuration"].update(model_update_strategy="typed_exclusive_v1",
+                                    model_lane=["parallel_disjoint_workers","single_integration_reviewer","exclusive_whole"])
+        out["capabilities"]["whole_blend_promotion"] = dict(status="available",
+            scope=["whole_blend"], operation_types=["whole_blend"],
+            requires=["exclusive reservation until independent review","base and candidate hash","pass"])
+        out["capabilities"]["worker_submission"]["exclusive_fields"]=["grant","base","changed","candidate","result","evidence"]
+    if project.workflow:
+        out["capabilities"]["inspection"]={"status":"available","entry":"tick / inspection start/finish","perspectives":project.workflow["perspectives"],"requires":["trusted configured inspection role command","model basis events"]}
+        out["capabilities"]["ticket_intake"]={"status":"available","entry":"inspection finish → durable Issue outbox","basis_events":True}
+        out["capabilities"]["deduplication"]={"status":"available","entry":"screen finish","requires":["independent low-cost screen adapter","exact comparison snapshot"],"outcomes":["new","duplicate","recurrence","held"]}
+        out["capabilities"]["quality_gate"]={"status":"available","entry":"review claim/start/pass","requires":["trusted exact basis/candidate renders","reference SHA256","receipt SHA256"],"render_adapter":"configured static argv" if project.cfg.get("quality_v1",{}).get("adapter") else "built-in named scenes"}
+        out["installation"]["verify"].append("python tests/workflow_test.py")
+    out["capabilities"]["workflow_monitor"] = {
+        "status":"available","entry":"python -m studio.monitor --capabilities / python -m launcher.monitor_service",
+        "requires":["complete read-only queue/receipt snapshot","prior monitor state"],
+        "actual_instances":"local process inventory via component_host --runtime-out; external adapters require connection",
+        "diagnosis":"output.diagnose contains changed/new/reminder anomaly evidence; no automatic launch",
+        "launches_llm":False,"mutates_board":False}
+    out["capabilities"]["human_review_ui"]={"status":"available","entry":"launcher.review_viewer","read_only":True,"requires":["local private viewer access","fresh queue/monitor and evidence snapshots"]}
+    out["capabilities"]["doctor"]={"status":"available","entry":"studio.doctor","launches_llm":False}
+    out["installation"]["verify"] += ["python tests/monitor_test.py","node tests/monitor_connector_test.js","python tests/monitor_service_test.py"]
+    return out

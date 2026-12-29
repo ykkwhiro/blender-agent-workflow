@@ -1,0 +1,102 @@
+{
+  "project": "new-blender-work",
+  "owner": "your-user",
+  "repository": "your-user/your-private-repository",
+  "state_ref": "heads/state/component-v1",
+  "record_marker": "<!-- component-dispatch:v1 -->",
+  "record_label": "New work",
+  "ticket_prefix": "EDIT-",
+  "work_prefix": "work/component-",
+  "condition_pattern": "VIEW_[A-Z0-9]+|front",
+  "priorities": {
+    "高": 1,
+    "中": 2,
+    "低": 3
+  },
+  "capacity": {
+    "research": 2,
+    "worker": 2,
+    "review": 1,
+    "inspection": 2,
+    "screen": 1
+  },
+  "total_limit": 8,
+  "ready_backlog": 2,
+  "worker_ids": [
+    "worker1",
+    "worker2"
+  ],
+  "scopes": {
+    "left": [
+      "mesh-left"
+    ],
+    "right": [
+      "mesh-right"
+    ]
+  },
+  "model": {
+    "strategy": "typed_blender_v1",
+    "root": "/absolute/private/project",
+    "seed_file": "seed.blend",
+    "candidate_directory": "integration-models",
+    "seed": {
+      "commit": "0000000000000000000000000000000000000000",
+      "branch": "candidate/initial",
+      "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "resources": {
+      "mesh-left": {
+        "type": "mesh_vertex",
+        "data": "Mesh",
+        "users": [
+          "Mesh Object"
+        ],
+        "indices": [
+          0,
+          1
+        ],
+        "groups": [
+          "left"
+        ],
+        "max_change": 0.01
+      },
+      "mesh-right": {
+        "type": "mesh_vertex",
+        "data": "Mesh",
+        "users": [
+          "Mesh Object"
+        ],
+        "indices": [
+          2,
+          3
+        ],
+        "groups": [
+          "right"
+        ],
+        "max_change": 0.01
+      }
+    }
+  },
+  "v2_compatible": false,
+  "workflow_v1": {
+    "perspectives": [
+      "overall",
+      "details"
+    ],
+    "max_findings": 12
+  },
+  "quality_v1": {
+    "conditions": [
+      {
+        "name": "front",
+        "scene": "Scene",
+        "camera": "Camera",
+        "lighting": "fixed",
+        "reference": "/absolute/private/project/reference/front.png",
+        "reference_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "percentage": 100,
+        "samples": 32
+      }
+    ]
+  }
+}

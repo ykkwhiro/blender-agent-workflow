@@ -1,0 +1,928 @@
+"""Project-configured dispatcher. CLI JSON is control data, never execute Issue text."""
+
+import argparse
+import json
+import re
+import secrets
+import subprocess
+import sys
+from copy import deepcopy
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+from . import basis, controller, screening, inspection_flow
+from .api import data, need, sha, unique
+from .intake import text
+from .issue_store import GitHub, encode, read_records
+from .project import load, DEFAULT_PATH
+from .scheduler import admit, max_effective
+from .capabilities import describe
+from adapters import dynamic_vertices as dynamic
+
+DEFAULT = load()
+ROLE = {"discovered": "research", "ready": "worker", "review_wait": "review"}
+ACTIONS = [
+    "capabilities",
+    "queue",
+    "tick",
+    "resume",
+    "start",
+    "check",
+    "extend",
+    "finish",
+    "fail",
+    "release",
+    "retry",
+    "repair",
+    "migrate",
+    "rollback",
+]
+
+
+def discovery(i, project=DEFAULT):
+    title = i["title"]
+    body = i["body"] or ""
+    parts = re.split(
+        r"(?m)^(?:##\s*)?(問題点?|リファレンス|参照|解決方針|方針)(?:[：:]|\s*$)", body
+    )
+    fields = {k: v.strip() for k, v in zip(parts[1::2], parts[2::2], strict=True)}
+    problem = fields.get("問題点") or fields.get("問題") or ""
+    ref = fields.get("リファレンス") or fields.get("参照") or ""
+    plan = fields.get("解決方針") or fields.get("方針") or ""
+    match = re.match(r"^\[([^\]]+)\]", title)
+    priority = project.priorities.get(match.group(1)) if match else None
+    notes = [
+        c["body"]
+        for c in sorted(i["notes"], key=lambda c: c["id"])
+        if (c.get("user") or {}).get("login") == project.owner
+        and not c["body"].startswith(project.record_marker)
+    ]
+    holds = {l["name"].casefold() for l in i["labels"]} & {
+        "hold",
+        "blocked",
+        "duplicate",
+        "wontfix",
+        "保留",
+        "停止",
+        "重複",
+        "in progress",
+        "作業中",
+    }
+    reason = None
+    if i["state"] != "open":
+        reason = "closed"
+    elif (
+        (i.get("user") or {}).get("login") != project.owner
+        or i.get("locked")
+        or i.get("assignees")
+        or holds
+    ):
+        reason = "external_hold"
+    elif not (
+        re.match(r"^状態[：:]\s*問題発見", body) and priority and problem and ref
+    ):
+        reason = "needs_triage"
+    elif any(len(x) > 4096 for x in (problem, ref, plan)):
+        reason = "oversize"
+    return {
+        "title": title,
+        "problem": problem,
+        "reference": ref,
+        "proposal": plan,
+        "priority": priority,
+        "latest": notes[-1][:4096] if notes else "",
+        "source": sha(data([title, body, notes])),
+        "blocked": reason,
+    }
+
+
+def description(n, d, project=DEFAULT):
+    return {
+        "id": project.ticket(n),
+        "title": d["title"],
+        "problem": d["problem"],
+        "area": project.project,
+        "condition": " ".join(sorted(set(re.findall(project.condition_pattern, d["problem"]))))
+        or "unspecified",
+        "state": "research_wait",
+    }
+
+
+def token(x):
+    need(
+        isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,125}", x), "IDENTIFIER"
+    )
+    return x
+
+
+def graph_for(grow, tip):
+    return {"rows": {grow["id"]: grow}, "tip": tip, "seq": 1}
+
+
+def reserve(r, project, grant=None, more=None):
+    cfg = project.controller_config
+    row = {
+        "id": project.ticket(r["issue"]),
+        "priority": r["priority"],
+        "queued": 1,
+        "state": "ready",
+        "scope": [],
+        "resources": [],
+    }
+    graph = graph_for(row, r["base"])
+    controller.compete(graph, cfg)
+    if more is None:
+        cmd, x = "reserve", {"scope": r["scope"]}
+    else:
+        row.update(
+            state="editing",
+            scope=r["scope"],
+            resources=r["resources"],
+            grant=grant,
+            base=r["base"],
+        )
+        cmd, x = "extend", {"scope": project.scopes_list(more), "grant": grant}
+    controller.operate(None, cfg, graph, cmd, project.worker_ids[0], row["id"], x)
+    need(row["state"] == "editing", "WAITING")
+    r.update(scope=row["scope"], resources=row["resources"])
+    return row["grant"]
+
+
+class Queue:
+    def row_locks(self,r):
+        if r.get("dynamic"):
+            need(r.get("scope")==[dynamic.SCOPE],"DYNAMIC_SCOPE")
+            return sorted(dynamic.locks(self.project,r["dynamic"]))
+        return self.project.resources_for(r["scope"])
+    def row_recorded(self,r):
+        if r.get("dynamic"):return dynamic.recorded(self.project,r["dynamic"])
+        return self.project.recorded_resources(r["scope"])
+    def conflict(self,resources,ignore=None):
+        used={k for k,n in self.reserved.items() if n!=ignore}
+        req=set(resources)
+        if used and "model:exclusive" in req or "model:exclusive" in used or req.intersection(used):return True
+        # Whole shared Mesh-data dependency conflicts with any coordinate/halo
+        # reservation on that mesh, including a dynamically selected point.
+        for whole,points in ((req,used),(used,req)):
+            for k in whole:
+                if k.startswith("block:Mesh:") and any(x.startswith("point:mesh-point:"+k[len("block:Mesh:"):] + ":") for x in points):return True
+        return False
+    def dyn(self):return self.store.dynamic()
+    def __init__(self, store, research_only=False):
+        self.store = store
+        self.project = project = getattr(store, "project", DEFAULT)
+        self.model = getattr(store, "model", basis.ModelBasis(project))
+        self.cfg = project.controller_config
+        self.research_only = research_only
+        need(not (research_only and project.workflow),"WORKFLOW_REQUIRES_TRUSTED_LOCAL_CONTROLLER")
+        self.rev, self.board, self.issues = deepcopy(store.snapshot())
+        self.basis = self.model.validate(self.board["basis"])
+        if project.hybrid and "geometry_v1" in project.model:
+            # Stored in the same CAS as the independently passed basis. Never trust worker input.
+            self.model.protected = self.board.get("protected",project.model["geometry_v1"]["protected"])
+            need(re.fullmatch("[0-9a-f]{64}",self.model.protected), "INVALID_GUARD")
+        self.rows, self.missing = read_records(self.board, self.issues, project)
+        self.legacy = self.board["version"] == 2
+        if self.legacy:
+            need(project.v2_compatible, "MIGRATION_NOT_CONFIGURED")
+            old = self.board["active"]
+            self.active = {old["job"]: old} if old else {}
+        else:
+            need(self.board["version"] == 3 and self.board["project"] == project.identity, "CONFIG_MISMATCH")
+            self.active = self.board["active"]
+        need(isinstance(self.active, dict), "INCONSISTENT_JOB")
+        held = {r["job"]: r for r in self.rows.values() if r["state"] in ("assigned", "running")}
+        need(len(held) == sum(r["state"] in ("assigned", "running") for r in self.rows.values())
+             and set(held) == set(self.active) and all(
+            key == a["job"] == held[key]["job"] and a["issue"] == held[key]["issue"]
+            and ((held[key]["role"] == "worker") == ("grant" in a))
+            for key, a in self.active.items()
+        ), "INCONSISTENT_JOB")
+        running_threads = [r["thread"] for r in held.values() if r["state"] == "running"]
+        need(len(running_threads) == len(set(running_threads)), "THREAD_BUSY")
+        self.inspections=inspection_flow.validate(self)
+        self.active_rows = held|{r["job"]:r for r in self.inspections.values() if r["state"] in ("assigned","running")}
+        need(len(self.active_rows)==len(held)+sum(r["state"] in ("assigned","running") for r in self.inspections.values()),"INSPECTION_JOB_COLLISION")
+        threads=[r["thread"] for r in self.active_rows.values() if r["state"]=="running"]
+        need(len(threads)==len(set(threads)),"THREAD_BUSY")
+        self.reserved={}
+        if project.component:
+            for n,row in self.rows.items():
+                if (row.get("role")=="worker" and row.get("state") in ("assigned","running","review_wait")
+                        or row.get("role")=="review" and row.get("state") in ("assigned","running","review_wait")):
+                    resources=self.row_locks(row)
+                    need(row["resources"]==self.row_recorded(row),"RESERVATION_CORRUPT")
+                    need(not self.conflict(resources),"RESERVATION_OVERLAP")
+                    self.reserved.update({x:n for x in resources})
+        self.info = {n: discovery(i, project) for n, i in self.issues.items()}
+        self.options = []
+        self.blocked = {}
+        seen = {}
+        # Already tracked items precede fresh ones when choosing the canonical issue.
+        for n in sorted(self.info, key=lambda k: (k not in self.rows, int(k))):
+            d = self.info[n]
+            r = self.rows.get(n, {})
+            state = r.get("state", "discovered")
+            reason = d["blocked"]
+            if n not in self.rows and any(
+                (c.get("user") or {}).get("login") == project.owner
+                and c["body"].startswith(project.record_marker)
+                for c in self.issues[n]["notes"]
+            ):
+                raise ValueError("ORPHAN_RECORD " + n)
+            if state not in ROLE and not (project.workflow and state=="screened"):
+                reason = reason or state
+            if project.workflow and state=="screened" and r.get("screen_source")!=d["source"]:state="discovered"
+            if project.workflow and state=="ready" and not r.get("screen_actor"):state="discovered"
+            if r and r["source"] != d["source"] and state == "ready":
+                reason = "changed_after_research"
+            # Drained v3 records may be reused, but v3 ready plans have no
+            # tested operation-type/scope contract for component editing.
+            if project.component and state=="ready" and not r.get("requested_types"):
+                state="discovered"
+            if state in ("ready", "review_wait") and r.get("basis") != self.basis:
+                if state == "ready":
+                    state = "discovered"
+                elif not project.component or project.whole(r.get("scope")):
+                    reason = "review_base_mismatch"
+            if not reason and project.component and state=="ready":
+                if self.conflict(self.row_locks(r)):
+                    reason="reservation_conflict"
+            signature = screening.key(description(n, d, project))
+            if not project.workflow and not reason and state == "discovered" and signature in seen:
+                reason = "duplicate_of:" + seen[signature]
+            if d["blocked"] is None and state != "duplicate":
+                seen.setdefault(signature, n)
+            if reason:
+                self.blocked[n] = reason
+            else:
+                self.options.append(
+                    {
+                        "issue": n,
+                        "role": ("screen" if project.workflow and state=="discovered" and (r.get("screen_source")!=d["source"] or not r.get("screen_actor")) else "research" if state=="screened" else ROLE[state]),
+                        "priority": d["priority"],
+                        "title": d["title"],
+                    }
+                )
+        for r in self.inspections.values():
+            if r["state"]=="waiting":self.options.append(dict(issue=r["issue"],role="inspection",priority=0,title="Inspect "+r["perspective"],event=r["event"]))
+        self.options.sort(
+            key=lambda o: (
+                o["role"] != "review",
+                o["priority"],
+                o["role"] != "worker",
+                -int(o["issue"]) if o["issue"].isdigit() else 0,
+            )
+        )
+        self.ready_count = sum(o["role"] == "worker" for o in self.options)
+        self.eligible = admit(project, self.options, self.active_rows.values(),
+                              self.ready_count, role="research" if research_only else None)
+
+
+    def research(self, n):
+        d = self.info[n]
+        r = description(n, d, self.project)
+        g = {"seq": int(n), "tip": self.basis["commit"], "rows": {}}
+        controller.operate(
+            None,
+            self.cfg,
+            g,
+            "discover",
+            "inspection",
+            self.project.ticket(n),
+            {k: r[k] for k in ("problem", "area", "condition", "title")}
+            | {"reference": d["reference"], "priority": d["priority"]},
+        )
+        for k, v in self.info.items():
+            if k != n:
+                g["rows"][self.project.ticket(k)] = description(k, v, self.project) | {
+                    "state": "resolved" if v["blocked"] == "closed" or self.project.workflow and self.rows.get(k,{}).get("state")=="reviewed" else "duplicate" if self.project.workflow and self.rows.get(k,{}).get("state")=="duplicate" else "external_hold" if self.project.workflow and v["blocked"] else "research_wait"
+                }
+        view = SimpleNamespace(**g, legacy=[])
+        item = g["rows"][self.project.ticket(n)]
+        return view, item, screening.compare(view, item)
+
+    def job(self, r):
+        n = r["issue"]
+        out = {
+            k: r[k]
+            for k in (
+                "job",
+                "issue",
+                "role",
+                "scope",
+                "priority",
+                "base",
+                "plan",
+                "evidence",
+                "candidate",
+                "result",
+                "researcher",
+                "worker",
+                "changed",
+                "resources",
+            )
+            if k in r
+        }
+        out.update(
+            url=f"https://github.com/{self.project.repository}/issues/{n}",
+            input_data=self.info[n]|({"duplicate_findings":[{"issue":k,"problem":self.info[k]["problem"],"reference":self.info[k]["reference"]} for k,v in self.rows.items() if v.get("match")=="duplicate" and v.get("related")==self.project.ticket(n) and v["source"]==self.info[k]["source"]]} if self.project.workflow else {}),
+            allowed_scopes=sorted(self.project.scopes),
+            branch=self.project.branch(r["job"]),
+            auto_merge=False,
+            model_sha256=r.get("basis", self.basis)["model_sha256"],
+            allow_edit=(r["role"] == "worker" and r.get("state") == "running"),
+            base_branch=r.get("basis", self.basis)["branch"],
+            callback={"action": "start", "job": r["job"], "requires": ["thread"]},
+            finish_fields={
+                "screen": ["comparison", "verdict", "target", "reason"],
+                "research": [
+                    "comparison",
+                    "verdict",
+                    "reason",
+                    "reference",
+                    "method",
+                    "scope",
+                ],
+                "worker": [
+                    "grant",
+                    "base",
+                    "changed",
+                    "result",
+                    "evidence",
+                    "candidate",
+                ],
+                "review": ["verdict", "result"],
+            }[r["role"]],
+            model_edits_require_grant=True,
+        )
+        if self.project.component:
+            if self.project.hybrid:
+                out["allowed_scopes"].append("whole_blend")
+                out["protected"] = getattr(self.model,"protected",None)
+            if self.project.whole(r.get("scope")):
+                out["strategy"]="whole_blend"
+                out["exclusive"]=True
+                if r["role"]=="review":
+                    if r.get("quality_receipt"):
+                        out["quality_receipt"]=r["quality_receipt"];out["quality_receipt_sha256"]=sha(data(r["quality_receipt"]))
+                    out["pass_fields"]=["base","candidate"]
+                    out["branch"]=r["candidate"]["branch"]
+                if "candidate_guard" in r:
+                    out["candidate_guard"]=r["candidate_guard"]
+                return out
+            out["strategy"]="typed_blender_v1"
+            if self.project.model.get("dynamic_v1"):
+                out["allowed_scopes"].append(dynamic.SCOPE)
+                if r["role"]=="research":out["dynamic_request_contract"]={"mesh":sorted(self.project.model["dynamic_v1"]["meshes"]),"indices":"ordered existing vertex IDs, max_edit applies","rings":"1..max_rings","type":"mesh_vertex or shape_key","key":"existing relative shape key if shape_key"}
+            if r["role"]=="research":
+                out["finish_fields"]+=["operation_types"]
+                out["supported_operation_types"]=sorted({s["type"] for s in self.project.model["resources"].values()})
+                if self.project.model.get("dynamic_v1"):out["supported_operation_types"]=sorted(set(out["supported_operation_types"])|{"mesh_vertex","shape_key"}|({"color"} if self.project.model["dynamic_v1"].get("allow_color") else set()))
+                if self.project.hybrid:
+                    out["supported_operation_types"].append("whole_blend")
+            if r["role"]=="worker":
+                out["finish_fields"]=["grant","base","patch","result","evidence"]
+                if r.get("dynamic"):
+                    out["strategy"]="dynamic_vertices_v1"
+                    out["dynamic_plan"]=r["dynamic"]
+                else:out["resources_spec"]={k:self.project.model["resources"][k] for scope in r["scope"] for k in self.project.scopes[scope]}
+                out["worker_artifact"]="typed intent log via python -m studio.delta_cli proposal or projected extract; no .blend uploads"
+            if r["role"]=="review":
+                out["patch_sha256"]=r["patch_sha256"]
+        if r["role"] == "review":
+            if r.get("quality_receipt"):
+                out["quality_receipt"]=r["quality_receipt"];out["quality_receipt_sha256"]=sha(data(r["quality_receipt"]))
+            out["pass_fields"] = ["base", "candidate"]
+            out["branch"] = r["candidate"]["branch"] if r.get("candidate") else None
+        if r["role"] in ("research","screen"):
+            _, _, comp = self.research(n)
+            related = re.findall(
+                r"#([0-9]+)", self.issues[n]["body"] + " " + self.info[n]["latest"]
+            )
+            order = list(
+                dict.fromkeys(related + [c["id"][len(self.project.ticket_prefix):] for c in comp["candidates"][:6]])
+            )
+            out.update(
+                screen_match=r.get("match"), screen_related=r.get("related"),
+                prior_plan=r.get("prior_plan"),
+                prior_basis=r.get("prior_basis"),
+                comparison=comp["snapshot"],
+                comparison_candidates=comp["candidates"] if r["role"]=="screen" else [],
+                compare_issues={
+                    k: self.info[k]["title"] for k in order if k in self.info and k != n
+                },
+            )
+        return out
+
+    def status(self):
+        jobs = []
+        quality_rows=[r for r in self.rows.values() if r.get("quality_receipt") and r.get("state") in ("assigned","running","reviewed","held")]
+        evidence=max(quality_rows,key=lambda r:r["seq"]) if quality_rows else None
+        promoted=[r for r in self.rows.values() if r.get("state")=="reviewed" and r.get("candidate")==self.basis]
+        basis_updated_at=self.board.get("basis_updated_at") or (max(promoted,key=lambda r:r["seq"]).get("at") if promoted else None)
+        for r in sorted(self.active_rows.values(), key=lambda a: a["seq"]):
+            row = {k: r.get(k) for k in
+                   ("job", "issue", "role", "thread", "state", "scope", "at", "event")}
+            row["input_changed"] = self.info[r["issue"]]["source"] != r["source"] if r["role"]!="inspection" else False
+            row["blocked"] = self.info[r["issue"]]["blocked"] if r["role"]!="inspection" else None
+            row["base_stale"] = r.get("basis") != self.basis
+            jobs.append(row)
+        return {
+            "version": 2,
+            "board_version": self.board["version"],
+            "repo": self.project.repository,
+            "project":self.project.identity,
+            **({"quality_evidence":{"receipt":evidence["quality_receipt"],"receipt_sha256":sha(data(evidence["quality_receipt"])),"state":evidence["state"],"at":evidence["at"]}} if evidence else {}),
+            "base": self.basis["commit"],
+            "basis": self.basis,
+            "basis_updated_at":basis_updated_at,
+            "seq": self.board["seq"],
+            "max_workers": self.project.capacity["worker"],
+            "capacities": self.project.capacity,
+            "configured_max": self.project.total_limit,
+            "effective_max": max_effective(self.project),
+            "ready_backlog": {"count": self.ready_count, "limit": self.project.ready_backlog},
+            "launch": False, "run": False,
+            "active": jobs[0] if len(jobs) == 1 else None,
+            "active_jobs": jobs,
+            "status": "needs_repair" if self.missing else "migration_required" if self.legacy
+                      else "available" if self.eligible else "busy" if jobs else "idle",
+            "next": None if self.legacy or self.missing or not self.eligible else self.eligible[0],
+            "queue": self.options,
+            **({"inspection_events":list(self.inspections.values())} if self.project.workflow else {}),
+            "blocked": self.blocked,
+            "records": {n: {k: r.get(k) for k in ("seq", "state", "event", "job",
+                         "role", "reason", "verdict","match","related","screen_actor")} for n, r in self.rows.items()},
+        }
+
+    def migrate(self, cmd, x):
+        need(not self.research_only and self.project.v2_compatible, "MIGRATION_NOT_CONFIGURED")
+        need(x.get("seq") == self.board["seq"] and not self.active and not self.missing,
+             "MIGRATION_REQUIRES_DRAINED_STATE")
+        need((cmd == "migrate") == self.legacy, "MIGRATION_VERSION")
+        b = self.board
+        b["seq"] += 1
+        b["transition"] = secrets.token_hex(16)
+        if cmd == "migrate":
+            b.update(version=3, project=self.project.identity, active={})
+        else:
+            b.pop("project")
+            b.update(version=2, active=None)
+        # No Issue is changed, all heads / pending receipt / basis preserved.
+        self.store.authorize()
+        self.store.commit(self.rev, b)
+        return {"version": 2, "board_version": b["version"], "seq": b["seq"],
+                "migrated": cmd == "migrate", "rolled_back": cmd == "rollback",
+                "launch": False, "run": False, "poll": False}
+
+    def save(self, r, event, reply):
+        b = self.board
+        b["seq"] += 1
+        # Same thread, callback, and clock tick must still yield sibling commits.
+        b["transition"] = secrets.token_hex(16)
+        n = r["issue"]
+        r.update(event=event, seq=b["seq"], at=datetime.now(UTC).isoformat())
+        body = encode(r, self.project)
+        need(len(body) < 60000, "RECORD_TOO_LARGE")
+        b["heads"][n] = sha(body.encode())
+        b["pending"] = {"issue": n, "body": body}
+        self.store.authorize()
+        if event in ("claim", "start", "extend", "resume", "finish"):
+            self.store.verify_input(n, self.issues[n], r["basis"] if self.project.component and r["role"]=="worker" else self.basis, metadata_only=r["role"] in ("research","screen"))
+        if r.get("candidate") and (r["state"] in ("review_wait", "reviewed")
+                or r.get("role") == "review" and event in ("claim", "start", "resume")):
+            self.store.verify_candidate(r["candidate"], self.basis)
+        if r.get("role")=="review" and self.project.cfg.get("quality_v1") and event in ("claim","start","resume","finish"):
+            from .quality import check
+            check(self.project,r.get("quality_receipt"),self.basis,r["candidate"],r["job"])
+        if r["state"] == "reviewed":
+            # One fast-forward publishes the inspection, next input and slot release.
+            if self.project.whole(r.get("scope")) and "geometry_v1" in self.project.model:
+                need(self.store.delta().whole_guard(r["candidate"]) == r["candidate_guard"],"GUARD_CHANGED")
+                b["protected"] = r["candidate_guard"]
+            b["basis"] = r["candidate"]
+            b["basis_updated_at"]=r["at"]
+            inspection_flow.append_events(b,self.project,b["basis"])
+            reply.update(advanced=True, basis=b["basis"], adopted=False, merged=False)
+        self.store.commit(self.rev, b)
+        self.store.post(n, body)
+        return {
+            "version": 2,
+            "launch": False,
+            "run": False,
+            "seq": b["seq"],
+            "job_id": r["job"],
+            "issue": n,
+            "state": r["state"],
+            "event": event,
+        } | reply
+
+    def end(self, r, state, event):
+        del self.board["active"][r["job"]]
+        retain=self.project.component and state=="review_wait"
+        r.update(state=state, resources=r.get("resources",[]) if retain else [], released=not retain)
+        return self.save(r, event, {"released": not retain, "poll": True})
+
+    def handle(self, cmd, x):
+        if cmd == "queue":
+            out = self.status()
+            if out["next"] and out["next"]["role"] == "research":
+                n = out["next"]["issue"]
+                r = self.rows.get(n, {})
+                out["preview"] = self.job({
+                    "issue": n, "role": "research", "job": "preview",
+                    "base": self.basis["commit"], "priority": self.info[n]["priority"],
+                    "prior_plan": r.get("plan"), "prior_basis": r.get("basis"),
+                })
+            return out
+        if cmd in ("migrate", "rollback"):
+            return self.migrate(cmd, x)
+        if cmd == "repair":
+            need(self.missing and x["seq"] == self.board["seq"], "NO_MATCHING_PENDING_EVENT")
+            if self.research_only:
+                need(self.rows[self.missing["issue"]]["role"] == "research", "RESEARCH_ONLY")
+            need(x.get("sender_stopped") is True, "CONFIRM_PREVIOUS_SENDER_STOPPED")
+            self.store.authorize()
+            b = self.board
+            b["seq"] += 1
+            b["transition"] = secrets.token_hex(16)
+            # Serialize repair attempts across runners before posting the exact body.
+            self.store.commit(self.rev, b)
+            self.store.post(self.missing["issue"], self.missing["body"])
+            return {"repaired": True, "seq": b["seq"], "launch": False, "run": False}
+        need(not self.legacy, "MIGRATION_REQUIRED")
+        need(not self.missing, "PENDING_COMMENT")
+        if self.project.workflow and not self.research_only:
+            if cmd=="retry" and x.get("event") in self.inspections:return inspection_flow.retry(self,x["event"],x)
+            if x.get("job") in self.active_rows and self.active_rows[x["job"]]["role"]=="inspection":
+                return inspection_flow.callback(self,self.active_rows[x["job"]],cmd,x)
+            if cmd=="tick":
+                pending=next((r for r in self.inspections.values() if r["state"]=="publishing"),None)
+                if pending:return inspection_flow.publish_next(self,pending)
+        if cmd == "tick":
+            if not self.eligible:
+                return self.status()
+            o = self.eligible[0]
+            n = o["issue"]
+            if o["role"]=="inspection":return inspection_flow.claim(self,self.inspections[o["event"]])
+            old = self.rows.get(n, {})
+            r = {} if o["role"] in ("research","screen") else old
+            if o["role"] == "research":
+                if self.project.workflow:
+                    r.update({k:old[k] for k in ("screen_actor","screen_source","screening","match","related") if k in old})
+                prior_plan = old.get("plan") or old.get("prior_plan")
+                prior_basis = old.get("basis") if old.get("plan") else old.get("prior_basis")
+                if prior_plan:
+                    r.update(prior_plan=prior_plan, prior_basis=prior_basis)
+            r.update(issue=n, job=secrets.token_hex(16), role=o["role"], state="assigned",
+                     thread=None, priority=o["priority"], base=self.basis["commit"],
+                     basis=self.basis, source=self.info[n]["source"], released=False)
+            a = {"issue": n, "job": r["job"]}
+            self.board["active"][r["job"]] = a
+            if r["role"] == "worker":
+                if self.project.component:
+                    self.store.delta().preflight(self.basis)
+                    if r.get("dynamic"):
+                        need(self.dyn().prepare(self.basis,r["dynamic"]["request"])==r["dynamic"],"DYNAMIC_PLAN_STALE")
+                    r["resources"]=self.row_recorded(r)
+                    need(not self.conflict(self.row_locks(r)),"RESERVATION_CONFLICT")
+                    a["grant"]=secrets.token_hex(16)
+                else:
+                    a["grant"] = reserve(r, self.project)
+            elif r["role"]=="review" and self.project.component and not self.project.whole(r["scope"]):
+                self.store.authorize()
+                try:
+                    r["candidate"]=self.store.stage_component(self.basis,r,r["job"])
+                except ValueError as ex:
+                    if not str(ex).startswith("REBASE_CONFLICT"):
+                        raise
+                    r["reason"]=str(ex)
+                    return self.end(r,"held","conflict")
+                r["integration_job"]=r["job"]
+            if r["role"]=="review" and self.project.cfg.get("quality_v1"):
+                self.store.authorize();self.store.verify_candidate(r["candidate"],self.basis)
+                r["quality_receipt"]=self.store.quality_capture(r["job"],self.basis,r["candidate"])
+            if r["role"] in ("research","screen"):
+                r["comparison"] = self.research(n)[2]["snapshot"]
+            return self.save(r, "claim", {"launch": True, "job": self.job(r)})
+        if cmd == "retry":
+            n = str(x["issue"])
+            r = self.rows[n]
+            need(not self.research_only, "RESEARCH_ONLY")
+            need(
+                all(a["issue"] != n for a in self.active.values())
+                and x["seq"] == r["seq"]
+                and not self.info[n]["blocked"],
+                "NOT_RETRYABLE",
+            )
+            need(
+                r["state"] in {"held", "failed", "reviewed", "duplicate", "ready"},
+                "NOT_RETRYABLE",
+            )
+            return self.save(
+                {
+                    "issue": n,
+                    "job": r["job"],
+                    "state": "discovered",
+                    "source": self.info[n]["source"],
+                    "reason": text(x["reason"]),
+                },
+                "retry",
+                {"poll": True},
+            )
+        a = self.active.get(x["job"])
+        need(a and a["job"] == x["job"], "STALE_JOB")
+        n = a["issue"]
+        r = self.rows[n]
+        need(r["job"] == a["job"], "INCONSISTENT_JOB")
+        need(not self.research_only or r["role"] == "research", "RESEARCH_ONLY")
+        if cmd == "release":
+            need(x["seq"] == r["seq"], "STALE_RELEASE")
+            r["reason"] = text(x["reason"])
+            return self.end(r, "held", "release")
+        thread = token(x["thread"]) if cmd != "resume" else None
+        if cmd == "fail":
+            need(r["state"] == "running" and thread == r["thread"], "WRONG_THREAD")
+            if r["role"] == "worker":
+                need(x.get("grant") == a["grant"], "STALE_GRANT")
+            r["reason"] = text(x["reason"])
+            return self.end(r, "failed", "fail")
+        same_base = r["base"] == self.basis["commit"] and r.get("basis") == self.basis
+        if r["role"] in ("research","screen") and not same_base:
+            if cmd in ("resume", "start"):
+                need(r["state"] == "assigned", "ALREADY_STARTED")
+                if cmd == "resume":
+                    need(x["seq"] == r["seq"], "STALE_RESUME")
+                r["reason"] = "Research must revalidate on the new working basis."
+                return self.end(r, "discovered", "stale_research")
+            if cmd == "finish":
+                need(r["state"] == "running" and thread == r["thread"], "WRONG_THREAD")
+                # Preserve bounded research findings as a revalidation aid, never as an approved plan.
+                need(x.get("comparison") == r["comparison"], "RECHECK_DUPLICATES")
+                r["reason"] = "Research completed on a superseded working basis; revalidation required."
+                if x.get("reference") and x.get("method"):
+                    r["plan"] = {"reference": text(x["reference"]), "method": text(x["method"])}
+                return self.end(r, "discovered", "stale_research")
+        need(same_base or (self.project.component and r["role"]=="worker" and not self.project.whole(r["scope"])), "STALE_BASE")
+        d = self.info[n]
+        need(not d["blocked"] and d["source"] == r["source"], "INPUT_CHANGED_OR_HELD")
+        if cmd in ("resume", "start"):
+            need(r["state"] == "assigned", "ALREADY_STARTED")
+            if r["role"] in ("research","screen"):
+                if self.research(n)[2]["snapshot"] != r["comparison"]:
+                    r["reason"] = "Comparison set changed before research started."
+                    return self.end(r, "discovered", "stale_comparison")
+            if cmd == "resume":
+                need(x["seq"] == r["seq"], "STALE_RESUME")
+                del self.board["active"][r["job"]]
+                r["job"] = a["job"] = secrets.token_hex(16)
+                self.board["active"][r["job"]] = a
+                if r["role"]=="review" and self.project.cfg.get("quality_v1"):
+                    self.store.authorize();r["quality_receipt"]=self.store.quality_capture(r["job"],self.basis,r["candidate"])
+                return self.save(
+                    r, "resume", {"launch": True, "job": self.job(r), "recovered": True}
+                )
+            need(
+                thread not in ["inspection", r.get("worker"), r.get("researcher"), r.get("screen_actor")],
+                "INDEPENDENT_THREAD_REQUIRED",
+            )
+            need(all(other.get("thread") != thread for key, other in self.active_rows.items()
+                     if key != r["job"]), "THREAD_BUSY")
+            r.update(state="running", thread=thread)
+            return self.save(
+                r, "start", {"run": True, "grant": a.get("grant"), "job": self.job(r)}
+            )
+        need(r["state"] == "running" and thread == r["thread"], "WRONG_THREAD")
+        if r["role"] == "worker":
+            need(x.get("grant") == a["grant"], "STALE_GRANT")
+        if cmd == "check":
+            self.store.verify_input(n, self.issues[n], r["basis"] if self.project.component and r["role"]=="worker" else self.basis, metadata_only=r["role"] in ("research","screen"))
+            return {
+                "valid": True,
+                "run": False,
+                "launch": False,
+                "scope": r.get("scope", []),
+                "seq": r["seq"],
+            }
+        if cmd == "extend":
+            need(r["role"] == "worker", "WORKER_REQUIRED")
+            if r.get("dynamic"):
+                q=dynamic.request(self.project,x["vertex_request"]);old=r["dynamic"]["request"]
+                need(q["mesh"]==old["mesh"] and q["type"]==old["type"] and q.get("key")==old.get("key") and q.get("attribute")==old.get("attribute") and q.get("domain")==old.get("domain"),"DYNAMIC_EXTEND_TYPE")
+                q=dict(q,indices=sorted(set(q["indices"])|set(old["indices"])),rings=max(q["rings"],old["rings"]))
+                p=self.dyn().prepare(r["basis"],q)
+                now=self.dyn().prepare(self.basis,q)
+                need(now["dependency"]==p["dependency"] and now["halo"]==p["halo"],"REBASE_CONFLICT DYNAMIC_EXTEND")
+                draft=dict(r,dynamic=p)
+                need(not self.conflict(self.row_locks(draft),ignore=n),"RESERVATION_CONFLICT")
+                r.update(dynamic=p,resources=self.row_recorded(draft))
+                a["grant"]=secrets.token_hex(16)
+            elif self.project.component:
+                scope=sorted(set(r["scope"])|set(self.project.scopes_list(x["scope"])))
+                self.project.scopes_list(scope)  # no mid-job escalation
+                locks=self.project.resources_for(scope)
+                need(not self.conflict(locks,ignore=n),"RESERVATION_CONFLICT")
+                r.update(scope=scope,resources=self.project.recorded_resources(scope))
+                a["grant"]=secrets.token_hex(16)
+            else:
+                a["grant"] = reserve(r, self.project, a["grant"], x["scope"])
+            return self.save(r, "extend", {"grant": a["grant"], "scope": r["scope"]}|({"job":self.job(r)} if self.project.component else {}))
+        need(cmd == "finish", "INVALID_ACTION")
+        if r["role"] == "screen":return self.screened(r,x)
+        if r["role"] == "research":
+            return self.prepared(r, x)
+        r["result" if r["role"] == "worker" else "inspection"] = text(x["result"])
+        if r["role"] == "worker":
+            if self.project.whole(r["scope"]):
+                need("patch" not in x and x.get("candidate") and x.get("changed")==r["scope"],
+                     "WHOLE_CANDIDATE_REQUIRED")
+                self.model.proposed(x["candidate"],self.basis,r["job"])
+                if "geometry_v1" in self.project.model:
+                    r["candidate_guard"]=self.store.delta().whole_guard(x["candidate"])
+            elif self.project.component:
+                need(x["base"]==r["basis"]["commit"] and "candidate" not in x and "patch" in x,"TYPED_DELTA_REQUIRED")
+                self.store.authorize()
+                try:
+                    h=self.store.store_patch(r["basis"],r["scope"],x["patch"],dynamic_plan=r["dynamic"]) if r.get("dynamic") else self.store.store_patch(r["basis"],r["scope"],x["patch"])
+                except ValueError as exc:
+                    if not self.project.model.get("geometry_v1") or not (
+                        str(exc).startswith("REBASE_CONFLICT") or
+                        str(exc) in ("PATCH_BASIS","OLD_VALUE_OR_DEPENDENCY_CHANGED")):
+                        raise
+                    r["reason"]="PATCH_CONFLICT "+str(exc)
+                    return self.end(r,"held","conflict")
+                r.update(patch_sha256=h,worker_basis=r["basis"],worker=thread,worker_job=r["job"],
+                         evidence=text(x["evidence"]))
+                return self.end(r,"review_wait","finish")
+            need(
+                x["base"] == self.basis["commit"]
+                and set(self.project.scopes_list(x["changed"])) <= set(r["scope"]),
+                "OUTSIDE_SCOPE_OR_BASE",
+            )
+            if x.get("candidate") is not None:
+                r["candidate"] = self.model.proposed(x["candidate"], self.basis, r["job"])
+            r.update(
+                evidence=text(x["evidence"]),
+                worker=thread,
+                changed=x["changed"],
+                worker_job=r["job"],
+            )
+            return self.end(r, "review_wait", "finish")
+        need(x["verdict"] in ("pass", "hold", "revise"), "INVALID_VERDICT")
+        if x["verdict"] == "pass":
+            need(x.get("base") == self.basis["commit"], "STALE_BASE")
+            need(
+                r.get("candidate") and x.get("candidate") == r["candidate"],
+                "NO_MATCHING_CANDIDATE",
+            )
+            self.model.proposed(r["candidate"], self.basis, r["integration_job"] if self.project.component and not self.project.whole(r["scope"]) else r["worker_job"])
+        if x["verdict"]=="pass" and self.project.cfg.get("quality_v1"):
+            need(x.get("quality_receipt_sha256")==sha(data(r.get("quality_receipt"))),"QUALITY_RECEIPT_REQUIRED")
+        r.update(verdict=x["verdict"], reviewer=thread)
+        return self.end(r, "reviewed" if r["verdict"] == "pass" else "held", "finish")
+
+    def screened(self,r,x):
+        view,item,comp=self.research(r["issue"])
+        need(x["comparison"]==r["comparison"],"RECHECK_DUPLICATES")
+        if comp["snapshot"]!=r["comparison"]:
+            r["reason"]="comparison changed; screen again"
+            return self.end(r,"discovered","stale_comparison")
+        target=self.project.ticket(str(x["target"])) if x.get("target") else None
+        if target:
+            n=str(x["target"])
+            need(n in self.info and self.rows.get(n,{}).get("state")!="duplicate","INVALID_TARGET")
+        screening.route(view,item,x["verdict"],target,x["reason"],"screen",r["thread"])
+        r.update(screen_actor=r["thread"],screen_source=r["source"],screening=item["comparison"],
+                 match=item["match"],related=item["related"])
+        state="duplicate" if r["match"]=="duplicate" else "held" if r["match"]=="suspected_duplicate" else "screened"
+        return self.end(r,state,"finish")
+
+    def prepared(self, r, x):
+        view, item, comp = self.research(r["issue"])
+        need(x["comparison"] == r["comparison"], "RECHECK_DUPLICATES")
+        if comp["snapshot"] != r["comparison"]:
+            r["reason"] = "Comparison set changed; revalidation required."
+            return self.end(r, "discovered", "stale_comparison")
+        if x["verdict"] == "hold":
+            r.update(researcher=r["thread"], reason=text(x["reason"]))
+            return self.end(r, "held", "finish")
+        if self.project.workflow:
+            need(r.get("screen_actor") and r.get("screen_source")==r["source"] and r.get("match") in ("new","recurrence"),"SCREEN_REQUIRED")
+            need(x["verdict"]=="different" and not x.get("target"),"RESEARCH_MUST_NOT_SCREEN")
+            item.update(state="research_wait",comparison=r["screening"],match=r["match"],related=r["related"])
+            r["researcher"]=r["thread"]
+        else:
+            target = self.project.ticket(str(x["target"])) if x.get("target") else None
+            if target:
+                need(
+                    str(x["target"]) in self.info
+                    and self.rows.get(str(x["target"]), {}).get("state") != "duplicate",
+                    "INVALID_TARGET",
+                )
+            screening.route(
+                view, item, x["verdict"], target, x["reason"], "research", r["thread"]
+            )
+            r.update(
+                researcher=r["thread"],
+                screening=item["comparison"],
+                match=item["match"],
+                related=item["related"],
+            )
+            if r["match"] in ("duplicate", "suspected_duplicate"):
+                return self.end(
+                    r, "duplicate" if r["match"] == "duplicate" else "held", "finish"
+                )
+        if x.get("scope")==[dynamic.SCOPE]:
+            try:
+                q=dynamic.request(self.project,x["vertex_request"])
+                need(x.get("operation_types")==[q["type"]],"DYNAMIC_OPERATION_TYPE")
+                p=self.dyn().prepare(self.basis,q)
+            except (ValueError,KeyError) as ex:
+                r.update(reason="dynamic_scope_hold: "+str(ex)[:300],plan={"reference":text(x["reference"]),"method":text(x["method"])})
+                return self.end(r,"held","finish")
+            r.update(dynamic=p,requested_types=[q["type"]])
+        elif self.project.whole(x.get("scope")):
+            need(x.get("operation_types")==["whole_blend"], "EXPLICIT_WHOLE_REQUIRED")
+            r["requested_types"]=["whole_blend"]
+        elif self.project.component:
+            requested=x.get("operation_types",[])
+            allowed={s["type"] for s in self.project.model["resources"].values()}
+            if type(requested)!=list or not requested or not all(type(t)==str and t in allowed for t in requested):
+                r.update(reason="unsupported_operation_type: no parallel assignment; explicit separate whole-blend approval required",
+                         requested_types=requested if isinstance(requested,list) and all(isinstance(t,str) for t in requested) else [],
+                         plan={"reference":text(x["reference"]),"method":text(x["method"])})
+                return self.end(r,"held","finish")
+            try:
+                scope=self.project.scopes_list(x["scope"])
+            except ValueError:
+                r.update(reason="unsupported_scope: no parallel assignment; configure tested adapter",requested_types=requested,
+                         plan={"reference":text(x["reference"]),"method":text(x["method"])})
+                return self.end(r,"held","finish")
+            supported={self.project.model["resources"][k]["type"] for s in scope for k in self.project.scopes[s]}
+            if not set(requested)<=supported:
+                r.update(reason="operation_not_supported_in_scope",requested_types=requested,
+                         plan={"reference":text(x["reference"]),"method":text(x["method"])})
+                return self.end(r,"held","finish")
+            r["requested_types"]=sorted(set(requested))
+        # No slot until the research record is durable on the issue.
+        graph = graph_for(item, self.basis["commit"])
+        cfg = self.cfg | {"workers": []}
+        controller.operate(None, cfg, graph, "inbox", r["thread"], item["id"], {})
+        controller.operate(
+            None,
+            cfg,
+            graph,
+            "ready",
+            r["thread"],
+            item["id"],
+            {"reference": x["reference"], "method": x["method"]},
+        )
+        need(item["state"] == "ready", "NOT_READY")
+        r.update(
+            plan={"reference": item["research_reference"], "method": item["method"]},
+            scope=[dynamic.SCOPE] if r.get("dynamic") else self.project.scopes_list(x["scope"]),
+        )
+        return self.end(r, "ready", "finish")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=ACTIONS)
+    p.add_argument(
+        "--live", action="store_true", help="allow configured private project state ref and Issue comments"
+    )
+    p.add_argument("--config", type=str, default=str(DEFAULT_PATH),
+                   help="trusted project configuration file")
+    p.add_argument("--research-only", action="store_true",
+                   help="metadata-only research runner; no editing or approval commands")
+    a = p.parse_args()
+    if a.action == "capabilities":
+        return describe(load(a.config))
+    readonly = a.action in ("queue", "check")
+    need(readonly or a.live, "USE_QUEUE_FOR_READ_ONLY")
+    x = (
+        {}
+        if a.action in ("queue", "tick")
+        else json.load(sys.stdin, object_pairs_hook=unique)
+    )
+    need(type(x) == dict, "OBJECT_REQUIRED")
+    return Queue(GitHub(a.live and not readonly, load(a.config)),
+                 research_only=a.research_only).handle(a.action, x)
+
+
+if __name__ == "__main__":
+    try:
+        print(data(main()).decode())
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        OSError,
+        AttributeError,
+        subprocess.TimeoutExpired,
+    ) as exc:
+        print(data({"error": str(exc), "launch": False, "run": False}).decode())
+        sys.exit(2)
+

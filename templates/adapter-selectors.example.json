@@ -1,0 +1,11 @@
+{
+  "native_blocks": {
+    "hair_material": {"type":"material","data":"Existing Material","groups":["hair_material"]},
+    "face_texture": {"type":"image","data":"Existing Packed Image","groups":["face_texture"]},
+    "hair_bundle": {"type":"hair_curves","data":"Existing Local Curves","groups":["hair_bundle"]},
+    "accessory": {"type":"object","data":"Independent Simple Object","groups":["accessory"]}
+  },
+  "dynamic_policy": {"meshes":["Existing Mesh"],"max_edit":128,"max_halo":2048,"max_rings":3,"max_change":0.00025,"hair_clearance":0.005,"allow_color":true,"max_color_change":0.025},
+  "object_transforms": {"accessory_transform":{"data":"Independent Quaternion Object","groups":["accessory_transform"],"max_change":0.1}},
+  "warning": "Examples only: prepare against the exact project basis to discover actual users, dependencies, UV groups and topology."
+}

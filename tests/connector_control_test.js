@@ -1,0 +1,14 @@
+const assert=require('node:assert/strict');const fs=require('node:fs');
+const run=eval('('+fs.readFileSync('launcher/connector_control.js','utf8')+'\n)');
+const config={repository:'owner/sample',owner:'owner',state_ref:'heads/state/sample'};
+const basis={branch:'work/sample-abc',commit:'b'.repeat(40),model_sha256:'e'.repeat(64)};
+function fixture({conflict=false,badReceipt=false,change=false}={}) {
+ let tip='a'.repeat(40),board={version:3,project:'x',basis,active:{},seq:0},issues=[{number:1,title:'[高] test',body:'test',state:'open',user:{login:'owner'},comments:0,assignees:[],labels:[],locked:false,updated_at:'2026'}],notes=[],writes=0,reads=0;
+ const api={get:async p=>{if(p==='/repos/owner/sample')return {full_name:'owner/sample',owner:{login:'owner'},private:true,permissions:{push:true}}; if(p.endsWith('/git/ref/heads/state/sample'))return {ref:'refs/heads/state/sample',object:{sha:tip}};if(p.endsWith('/git/ref/heads/'+basis.branch))return {ref:'refs/heads/'+basis.branch,object:{sha:basis.commit}};if(p.includes('/issues?')){reads++;return change&&reads>1?issues.map(i=>({...i,title:'updated'})):issues}if(p.includes('/issues/comments?'))return notes;if(p.endsWith('/issues/comments/42'))return notes[0];throw Error(p)},board:async()=>board,createCommit:async(repo,parent,b)=>{writes++;assert.equal(parent,tip);board=b;return 'c'.repeat(40)},casRef:async(repo,ref,expected,newtip)=>{writes++;if(conflict)return false;assert.equal(expected,tip);tip=newtip;return true},comment:async(repo,issue,body)=>{writes++;notes=[{id:42,user:{login:badReceipt?'not-owner':'owner'},body,issue_url:'/issues/1'}];return 42}};
+ const plan=async x=>({provisional:true,result:{launch:true,job:{role:'research'}},mutation:{repository:config.repository,ref:config.state_ref,expected_sha:x.expected_sha,force:false,board:{...x.board,active:{test:{job:'test'}}},comment:{issue:'1',body:'receipt',expected_owner:'owner'}}});
+ return {api,plan,get writes(){return writes}};
+}
+(async()=>{let f=fixture();let o=await run({config,action:'tick',api:f.api,plan:f.plan,dryRun:true});assert(o.provisional);assert.equal(f.writes,0);o=await run({config,action:'tick',api:f.api,plan:f.plan});assert(o.confirmed&&o.launch);assert.equal(f.writes,3);
+ f=fixture({conflict:true});await assert.rejects(run({config,action:'tick',api:f.api,plan:f.plan}),/CAS_CONFLICT/);assert.equal(f.writes,2);
+ f=fixture({badReceipt:true});await assert.rejects(run({config,action:'tick',api:f.api,plan:f.plan}),/COMMENT_UNCERTAIN/);assert.equal(f.writes,3);
+ f=fixture({change:true});await assert.rejects(run({config,action:'tick',api:f.api,plan:f.plan}),/SNAPSHOT_CHANGED/);assert.equal(f.writes,0);console.log('PASS connector dry-run, confirmed receipt, CAS rejection, wrong owner, changed snapshot');})().catch(e=>{console.error(e);process.exit(1)});
