@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from . import basis, controller, screening, inspection_flow, durable, research_guard
+from . import basis, controller, screening, inspection_flow, durable, research_guard, screen_retry
 from .api import data, need, sha, unique
 from .intake import text
 from .issue_store import GitHub, encode, read_records
@@ -240,7 +240,9 @@ class Queue:
                 raise ValueError("ORPHAN_RECORD " + n)
             if state not in ROLE and not (project.workflow and state=="screened"):
                 reason = reason or state
-            if project.workflow and state=="screened" and r.get("screen_source")!=d["source"]:state="discovered"
+            if project.workflow and not screen_retry.cached_valid(self,n,r):
+                reason=d["blocked"] or "screen_retry_proof_invalid"
+            if project.workflow and state=="screened" and not screen_retry.usable(self,n,r):state="discovered"
             if project.workflow and state=="ready" and not r.get("screen_actor"):state="discovered"
             if r and r["source"] != d["source"] and state == "ready":
                 reason = "changed_after_research"
@@ -267,7 +269,7 @@ class Queue:
                 self.options.append(
                     {
                         "issue": n,
-                        "role": ("screen" if project.workflow and state=="discovered" and (r.get("screen_source")!=d["source"] or not r.get("screen_actor")) else "research" if state=="screened" else ROLE[state]),
+                        "role": ("screen" if project.workflow and state=="discovered" and not screen_retry.usable(self,n,r) else "research" if state=="screened" else ROLE[state]),
                         "priority": d["priority"],
                         "title": d["title"],
                     }
@@ -342,6 +344,7 @@ class Queue:
                 "candidate",
                 "result",
                 "researcher",
+                "retry_reason",
                 "worker",
                 "changed",
                 "resources",
@@ -754,9 +757,12 @@ class Queue:
             if o["role"]=="inspection":return inspection_flow.claim(self,self.inspections[o["event"]])
             old = self.rows.get(n, {})
             r = {} if o["role"] in ("research","screen") else old
+            if o["role"] in ("research","screen") and self.project.workflow:
+                retry_reason=old.get("reason") if old.get("event")=="retry" else old.get("retry_reason")
+                if retry_reason:r["retry_reason"]=retry_reason
             if o["role"] == "research":
                 if self.project.workflow:
-                    r.update({k:old[k] for k in ("screen_actor","screen_source","screening","match","related") if k in old})
+                    r.update({k:old[k] for k in (*screen_retry.FIELDS,"screen_subject_sha256","screen_retry_proof") if k in old})
                 prior_plan = old.get("plan") or old.get("prior_plan")
                 prior_basis = old.get("basis") if old.get("plan") else old.get("prior_basis")
                 if prior_plan:
@@ -814,26 +820,32 @@ class Queue:
                 "NOT_RETRYABLE",
             )
             need(
-                r["state"] in {"held", "failed", "reviewed", "duplicate", "ready"},
+                (r["state"] in {"held", "failed", "reviewed", "duplicate", "ready"}
+                 or self.project.workflow and (r["state"]=="screened" or r["state"]=="discovered" and r.get("event")=="retry" and not r.get("screen_actor"))),
                 "NOT_RETRYABLE",
             )
-            return self.save(
-                {
-                    "issue": n,
-                    "job": r["job"],
-                    "state": "discovered",
-                    "source": self.info[n]["source"],
-                    "reason": text(x["reason"]),
-                },
-                "retry",
-                {"poll": True},
-            )
+            if self.project.workflow:
+                need(r["state"]!="duplicate", "DUPLICATE_RETRY_CANONICAL_ONLY")
+            proof=screen_retry.recover(self,n,r)
+            retry={"issue":n,"job":r["job"],"state":"screened" if proof else "discovered",
+                   "source":self.info[n]["source"],"reason":text(x["reason"])}
+            if proof:
+                # The prior plan is an aid, not a prepared/approved plan.
+                if r.get("plan") or r.get("prior_plan"):
+                    retry.update(prior_plan=r.get("plan") or r["prior_plan"],
+                                 prior_basis=r.get("basis") if r.get("plan") else r.get("prior_basis"))
+                retry.update(proof)
+                need(self.store.snapshot()==(self.rev,self.board,self.issues),"SNAPSHOT_CHANGED")
+                self.store.verify_input(n,self.issues[n],self.basis,metadata_only=True)
+            return self.save(retry,"retry",{"poll":True,"screen_reused":bool(proof)})
         a = self.active.get(x["job"])
         need(a and a["job"] == x["job"], "STALE_JOB")
         n = a["issue"]
         r = self.rows[n]
         need(r["job"] == a["job"], "INCONSISTENT_JOB")
         need(not self.research_only or r["role"] == "research", "RESEARCH_ONLY")
+        if self.project.workflow and cmd not in ("release","fail"):
+            need(screen_retry.cached_valid(self,n,r),"SCREEN_RETRY_PROOF_INVALID")
         if cmd == "release":
             if r.get("quality_pending"):need(x.get("capture_stopped") is True,"CONFIRM_QUALITY_CAPTURE_STOPPED")
             need(x["seq"] == r["seq"], "STALE_RELEASE")
@@ -996,7 +1008,8 @@ class Queue:
             need(n in self.info and self.rows.get(n,{}).get("state")!="duplicate","INVALID_TARGET")
         screening.route(view,item,x["verdict"],target,x["reason"],"screen",r["thread"])
         r.update(screen_actor=r["thread"],screen_source=r["source"],screening=item["comparison"],
-                 match=item["match"],related=item["related"])
+                 match=item["match"],related=item["related"],
+                 screen_subject_sha256=screen_retry.subject_hash(self.issues[r["issue"]],self.project))
         state="duplicate" if r["match"]=="duplicate" else "held" if r["match"]=="suspected_duplicate" else "screened"
         return self.end(r,state,"finish")
 
@@ -1180,9 +1193,11 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
         need(action=="tick","COMPLETION_CLAIM_ACTION")
         if queue.rev:durable.verify_migration_history(store,(queue.rev,queue.board,queue.issues),drained=False)
     out=queue.handle(action,payload)
-    lifecycle={"start","finish","extend","fail","release","resume","durable-start",
+    lifecycle={"start","finish","extend","fail","release","resume","retry","durable-start",
                "durable-observe","durable-callback","migrate","rollback"}
-    claimed=confirm_claim and action=="tick" and bool(out.get("launch") or out.get("quality_pending"))
+    retry_claimed=(action in ("tick","claim-ready") and bool(out.get("launch") or out.get("quality_pending"))
+                   and queue.rows.get(out.get("issue"),{}).get("screen_retry_proof") is not None)
+    claimed=(confirm_claim and action=="tick" and bool(out.get("launch") or out.get("quality_pending"))) or retry_claimed
     if (action not in lifecycle and not claimed) or queue.board["seq"]==old_seq:return out
     pre_stats=getattr(store,"_proof_stats",None)
     pre_anchor=getattr(store,"_proof_candidate",None)
@@ -1194,6 +1209,10 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
         need(post.rev is not None and post.rev!=old_rev and data(post.board)==data(queue.board)
              and not post.missing,"DURABLE_POST_CAS_READBACK")
         verify_issue_readback(old_issues,post.issues,old_heads,post.board,queue.project.owner)
+        if (action=="retry" and out.get("screen_reused") is True) or retry_claimed:
+            n=out.get("issue");r=post.rows.get(n,{})
+            need(r.get("screen_retry_proof") is not None and screen_retry.cached_valid(post,n,r),
+                 "SCREEN_RETRY_POST_CAS_PROOF")
         # The old-tip proof was already completed in this trusted process;
         # use it temporarily and recheck all historical owner receipts.
         if type(pre_cache) is ProofCache and type(pre_anchor) is Anchor:

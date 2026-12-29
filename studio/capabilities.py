@@ -95,6 +95,7 @@ def describe(project):
     if project.workflow:
         out["capabilities"]["inspection"]={"status":"available","entry":"tick / inspection start/finish","perspectives":project.workflow["perspectives"],"requires":["trusted configured inspection role command","model basis events"]}
         out["capabilities"]["ticket_intake"]={"status":"available","entry":"inspection finish → durable Issue outbox","basis_events":True}
+        out["capabilities"]["canonical_research_retry"]={"status":"available","entry":"retry → screened → fresh research claim","requires":["owner-authenticated canonical screen finish/start/assigned history","unchanged screening subject or proved plan-only replacement","fresh research basis/comparison/attestation"],"duplicate_resurrection":False,"old_unverifiable_history":"normal screen; no reuse"}
         out["capabilities"]["deduplication"]={"status":"available","entry":"screen finish","requires":["independent low-cost screen adapter","exact comparison snapshot"],"outcomes":["new","duplicate","recurrence","held"]}
         out["capabilities"]["quality_gate"]={"status":"available","entry":"review claim/start/pass","requires":["trusted exact basis/candidate renders","reference SHA256","receipt SHA256"],"render_adapter":"configured static argv" if project.cfg.get("quality_v1",{}).get("adapter") else "built-in named scenes"}
         out["capabilities"]["scoped_research_comparison"]={

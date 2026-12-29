@@ -12,7 +12,7 @@ VERSION=3
 MAX_ENTRIES=192
 MAX_BYTES=32000
 SEMANTIC=("match","related","screen_source","screening","plan","scope",
-          "requested_types","dynamic","prior_plan","prior_basis","reason",
+          "requested_types","dynamic","prior_plan","prior_basis","reason","retry_reason",
           "verdict","candidate","quality_receipt","evidence","result")
 
 
@@ -57,7 +57,7 @@ def snapshot(q,n,cohort,comp):
         # Don't interpret machine-generated actor IDs, hash digests,
         # candidate branch names or geometry resources as textual citations.
         # Their authoritative values still participate in the semantic hash.
-        prose=[semantic[k] for k in ("related","plan","prior_plan","reason","evidence","result") if k in semantic]
+        prose=[semantic[k] for k in ("related","plan","prior_plan","reason","retry_reason","evidence","result") if k in semantic]
         screen=semantic.get("screening")
         if isinstance(screen,dict):prose.append(screen.get("reason",""))
         links.update(extract(q.project,*prose,known=visible(q)))
@@ -103,6 +103,7 @@ def capture(q,r,comp):
         shown=presented(q,n,comp)
         roots={n,*shown}
         if r.get("prior_plan"):roots.update(extract(q.project,r["prior_plan"],known=visible(q)))
+        if r.get("retry_reason"):roots.update(extract(q.project,r["retry_reason"],known=visible(q)))
         if isinstance(r.get("screening"),dict):
             roots.update(extract(q.project,r["screening"].get("reason",""),known=visible(q)))
     except (KeyError,TypeError,ValueError,AttributeError):return None
