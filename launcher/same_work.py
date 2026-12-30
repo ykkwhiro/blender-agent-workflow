@@ -81,7 +81,8 @@ def run(host, actor, stage, workspace, reserve, exchange):
              and answer["job"] == job and answer["context_sha256"] == request["context_sha256"]
              and digest(folder/"context.json") == request["context_sha256"], "TICKET_RESULT_CHANGED")
         action, payload = result(start, packet, answer["answer"])
-        need(action == "finish", "COMPLETE_TICKET_ANSWER_REQUIRED")
+        need(action == "finish" or (stage == "edit" and action == "fail"),
+             "COMPLETE_TICKET_ANSWER_REQUIRED")
         host._clear()
         _, tip = host.snapshot()
         key = (host.project, "local-finish-" + job)
@@ -103,6 +104,9 @@ def run(host, actor, stage, workspace, reserve, exchange):
         post = host.session.last_tip(q.project)
         ack = dict(status="finished", job=job, state=done["state"], seq=done["seq"],
                    expected_sha=tip[1], revision=post[1], actual_model=None, model_verified=False)
+        if action == "fail":
+            need(done["state"] == "failed" and done.get("released") is True, "EDIT_STOP_UNCONFIRMED")
+            ack.update(released=True)
         host.db.execute("UPDATE events SET result=? WHERE project=? AND id=?", (data(ack).decode(), *key))
         count += 1
         send(ack)

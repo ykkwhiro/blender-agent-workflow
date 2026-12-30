@@ -54,4 +54,9 @@ def result(start, packet, answer):
             return "finish",answer | pins
         return "prepare-worker",answer | pins
     need(ctx["allow_edit"] and start.get("grant") and ctx["scope"], "NO_RESERVATION")
+    if "verdict" in answer or "editing_stopped" in answer:
+        # Explicit surrender of this edit grant, never a provider stop receipt.
+        need(set(answer)=={"verdict","reason","editing_stopped"} and answer["verdict"]=="hold"
+             and answer["editing_stopped"] is True and _text(answer["reason"]), "EDIT_HOLD_REQUIRED")
+        return "fail",dict(reason=answer["reason"],grant=start["grant"])
     return "finish",answer | {"base":job["base"],"grant":start["grant"]}

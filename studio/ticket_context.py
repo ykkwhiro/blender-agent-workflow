@@ -28,7 +28,8 @@ def reply_format(job, ctx):
         return dict(required=["findings"],max_findings=job.get("max_findings"),
                     finding=["title","problem","reference","priority"],priority=job.get("priorities",[]))
     if task=="edit":
-        return dict(required=["result","evidence"],artifact="Return the candidate separately to the host.")
+        return dict(required=["result","evidence"],artifact="Return the candidate separately to the host.",
+                    hold=dict(verdict="hold",reason="Why no candidate can be submitted",editing_stopped=True))
     if job["role"]=="worker":
         return dict(required=["reference","method","scope","operation_types"],stop=["hold","research"])
     study = task=="research" and "comparison" not in job
