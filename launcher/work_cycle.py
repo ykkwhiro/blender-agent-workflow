@@ -145,11 +145,9 @@ class WorkCycle:
                 proof=hold_retry.eligible(q,n)
                 if not proof:
                     continue
-                if not any(rt["role"]=="research" and rt["mode"]=="native" for rt in q.work_routes):
+                if not any(rt["role"]=="research" and rt["mode"]=="native" and
+                           "research" in rt.get("stages",["research"]) for rt in q.work_routes):
                     self.waiting[n]="waiting_for_work_route"
-                    continue
-                if not self.runtime.model_available():
-                    self.waiting[n]="model_unavailable"
                     continue
                 decide=getattr(self.port,"research_clearance",None)
                 if not decide or decide(dict(proof))!=proof:

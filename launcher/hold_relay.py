@@ -28,7 +28,7 @@ def preview(q, root):
         proof = hold_retry.eligible(q,n)
         if proof:
             grants[n] = sha(data(hold_retry.marker(proof)))
-    return scope(q,root) | dict(tickets=grants)
+    return scope(q,root) | dict(tickets=grants,model_role="worker")
 
 
 def eligible(q, approved, root, row):
@@ -42,51 +42,32 @@ def eligible(q, approved, root, row):
             and marker["inputs"]==sha(data(research_intake.study_inputs(q,n,row))))
 
 
-def select(q, approved, root, policy):
-    # Only claim an authorized, initial study. Never claim a different role,
-    # a pending plan or a pending publication as a side effect of polling.
-    need(not q.outbox_status.get("publishing") and not q.outbox_status.get("posting")
-         and not q.outbox_status.get("hard_block") and not q.outbox_status.get("completed_unregistered"),
-         "RELAY_OUTBOX_PENDING")
-    work_routes.restrict(q,policy)
-    q.eligible = [o for o in q.eligible if o["role"]=="research" and not o.get("task")
-                  and q.rows.get(o["issue"],{}).get("event")=="retry"
-                  and eligible(q,approved,root,q.rows[o["issue"]])]
-    return q.eligible[0]["issue"] if q.eligible else None
-
-
 def issue(h, approved, root, reserve):
     h._clear()
     q,tip = h.snapshot()
-    need(approved==scope(q,root)|dict(tickets=approved.get("tickets")) and
-         type(approved["tickets"]) is dict, "RELAY_APPROVAL_SCOPE")
+    legacy = scope(q,root) | dict(tickets=approved.get("tickets"))
+    need(type(approved.get("tickets")) is dict,"RELAY_APPROVAL_SCOPE")
+    if approved == legacy | dict(model_role="worker"):
+        need(not any(q.outbox_status.get(k) for k in
+                     ("publishing","posting","hard_block","completed_unregistered")), "RELAY_OUTBOX_PENDING")
+        if not any(r["role"]=="research" and "research" in r.get("stages",["research"])
+                   for r in q.work_routes):
+            return dict(status="waiting_for_work_route")
+        for opt in hold_retry.ordered(q):
+            proof = hold_retry.eligible(q,opt["issue"])
+            if proof and approved["tickets"].get(opt["issue"])==sha(data(hold_retry.marker(proof))):
+                result = h.retry_study(q,tip,proof)
+                need(not result.get("reconcile") and not result.get("duplicate"), "RELAY_RECONCILE")
+                return dict(status="queued_for_research",issue=opt["issue"])
+        return dict(status="no_authorized_study")
+    # Prior approvals may only complete a previously bound claim.
+    need(approved==legacy,"RELAY_APPROVAL_SCOPE")
     for offer in h._offers(q):
         row = q.active_rows[offer["job"]]
         if (offer.get("model")==hold_retry.MODEL and offer["role"]=="research"
                 and row.get("study_only") and not row.get("study") and eligible(q,approved,root,row)):
             return emit(h,q,tip,offer,approved,root,reserve)
-    n = select(q,approved,root,h.dispatch)
-    if n is None:
-        if not any(r["role"]=="research" and r["mode"]=="native" for r in q.work_routes):
-            return dict(status="waiting_for_work_route")
-        for opt in hold_retry.ordered(q):
-            proof = hold_retry.eligible(q,opt["issue"])
-            if not proof or approved["tickets"].get(proof["issue"])!=sha(data(hold_retry.marker(proof))):
-                continue
-            result = h.retry_study(q,tip,proof)
-            need(not result.get("reconcile") and not result.get("duplicate"), "RELAY_RECONCILE")
-            q,tip = h.snapshot()
-            n = select(q,approved,root,h.dispatch)
-            break
-    if n is None:
-        return dict(status="no_authorized_study")
-    def check(current):
-        need(select(current,approved,root,h.dispatch)==n,"RELAY_SELECTION_CHANGED")
-    claim = h.session._one("tick",{},expected=tip,precheck=check,confirm_claim=True)
-    q,tip = h.snapshot()
-    need(claim.get("launch") and claim["issue"]==n,"RELAY_CLAIM_CHANGED")
-    offer, = [o for o in h._offers(q) if o["job"]==claim["job_id"]]
-    return emit(h,q,tip,offer,approved,root,reserve)
+    return dict(status="no_authorized_study")
 
 
 def emit(h,q,tip,offer,approved,root,reserve):

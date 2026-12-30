@@ -94,11 +94,26 @@ def eligible(q, n):
         return None
     return dict(project=q.project.identity,issue=n,role=r["role"],job=r["job"],seq=r["seq"],inputs=inputs,
                 receipt=q.board["heads"][n],source=q.info[n]["source"],basis=sha(data(q.basis)),
-                reason=reason,model=MODEL)
+                reason=reason,model=MODEL,model_role="worker")
+
+
+def carry(previous, claimed):
+    if FIELD in previous:
+        claimed[FIELD] = previous[FIELD]
+        claimed["astra_edit_only"] = True
+
+
+def bound(row, *, next_role=None):
+    """Grandfather earlier claims. New claims bind only the implementation."""
+    if FIELD not in row:
+        return False
+    if next_role is not None:
+        return next_role == "worker"
+    return row.get("astra_edit_only") is not True or row.get("role") == "worker"
 
 
 def request(row):
-    return row.get(FIELD,{}).get("model")
+    return row[FIELD]["model"] if bound(row) else None
 
 
 def ordered(q):

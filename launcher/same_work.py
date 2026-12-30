@@ -41,7 +41,7 @@ def run(host, actor, stage, workspace, reserve, exchange):
             return dict(status="publication_pending", completed=count)
         # Never claim a model-bound retry, even if another worker could take it.
         q.eligible = [o for o in q.eligible if tickets.stage(o) == stage and
-                      hold_retry.FIELD not in q.rows.get(o["issue"], {})]
+                      not hold_retry.bound(q.rows.get(o["issue"], {}),next_role=o["role"])]
         step = pull_next(host, q, tip, [role], {}, worker_factory=TicketWorker,
                          stages={actor: [stage]})
         if not step or not step.get("assigned_job") or step.get("reconcile"):
@@ -54,7 +54,8 @@ def run(host, actor, stage, workspace, reserve, exchange):
             row = current.active_rows[job]
             need(work_routes.local_actor(current.project, route)
                  and work_routes.pinned(current,row) == route and tickets.assigned_stage(row) == stage
-                 and hold_retry.FIELD not in row and row["basis"] == current.basis, "ASSIGNMENT_CHANGED")
+                 and not hold_retry.bound(row) and hold_retry.qa_current(current,row)
+                 and row["basis"] == current.basis, "ASSIGNMENT_CHANGED")
 
         check(q)
         need(offer["status"] == "awaiting_explicit_start", "START_NOT_ALLOWED")

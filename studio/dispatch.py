@@ -964,8 +964,7 @@ class Queue:
                 r["ticket_study"] = True
                 if old.get("match")=="recurrence":
                     r.update(match="recurrence",related=old["related"])
-            if hold_retry.FIELD in old:
-                r[hold_retry.FIELD]=old[hold_retry.FIELD]
+            hold_retry.carry(old,r)
             r.update(work_route=work_routes.binding(route),
                      issue=n, job=secrets.token_hex(16), role=o["role"], state="assigned",
                      thread=None, priority=o["priority"], base=self.basis["commit"],
@@ -1072,6 +1071,7 @@ class Queue:
             approved = getattr(self,"_hold_retry",None)
             if approved is not None:
                 retry[hold_retry.FIELD]=hold_retry.marker(approved)
+                retry["astra_edit_only"]=True
             if quarantine:
                 from .ledger import quarantine_waiting
                 retry.update(quarantine_waiting(self, n, r, x))
@@ -1103,7 +1103,7 @@ class Queue:
             need(direct_worker.dependencies_current(self,r), "STALE_DIRECT_WORKER_PLAN")
         if r["role"]=="review" and cmd in ("start","resume"):
             need(direct_worker.dependencies_current(self,r), "STALE_DIRECT_WORKER_PLAN")
-        if cmd=="finish" and hold_retry.FIELD in r:
+        if cmd=="finish" and hold_retry.bound(r):
             study = getattr(self,"_work_study",None)
             if study is None:
                 need(getattr(self,"_observed_model",None)==hold_retry.request(r)==hold_retry.MODEL,
@@ -1114,7 +1114,7 @@ class Queue:
                      and study["study_receipt"]["requested_model"]==hold_retry.request(r)==hold_retry.MODEL,
                      "WORK_STUDY_ONLY")
                 r["work_study_v1"]=study["study_receipt"]
-        if cmd=="start" and hold_retry.FIELD in r:
+        if cmd=="start" and hold_retry.bound(r):
             need(getattr(self,"_requested_model",None)==hold_retry.request(r)==hold_retry.MODEL,
                  "ASTRA_HOST_REQUIRED")
         if cmd == "release":

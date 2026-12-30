@@ -198,7 +198,7 @@ class EventHost:
 
     def retry_study(self,q,tip,proof):
         event=dict(version="host-event.v1",project=self.project,type="retry",id="retry-"+proof["job"],
-                   body=dict(issue=proof["issue"],seq=proof["seq"],reason="Authorized Astra reassessment"))
+                   body=dict(issue=proof["issue"],seq=proof["seq"],reason="Authorized reassessment with Astra implementation"))
         return self._handle(event,origin=(q,tip),research_clearance=proof)
 
     def start_offer(self,offer,tip,validate):
@@ -213,10 +213,10 @@ class EventHost:
             need(row["state"]=="assigned" and row["seq"]==offer["claim_seq"] and
                  durable.receipt(fresh,row)==offer["claim_receipt"] and work_routes.pinned(fresh,row)==route,"WORK_OFFER_CHANGED")
             validate(fresh)
+            if not hold_retry.qa_current(fresh,row):
+                raise MissingQA
             if model:
                 need(hold_retry.request(row)==model==hold_retry.MODEL,"MODEL_UNAVAILABLE")
-                if not hold_retry.qa_current(fresh,row):
-                    raise MissingQA
                 fresh._requested_model=model
             # Only fence after all pre-CAS checks pass.
             self.db.execute("INSERT INTO events VALUES (?,?,?,NULL)", (*key,sha(data(offer))))

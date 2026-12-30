@@ -2,7 +2,7 @@
 import re
 from collections import Counter
 
-from . import durable, tickets
+from . import durable, tickets, hold_retry
 from .api import data, need, sha
 
 
@@ -113,7 +113,7 @@ def choose(q, option, policy=None, *, only=None):
             continue
         if "stages" in route and tickets.stage(option) not in route["stages"]:
             continue
-        if "astra_retry_v1" in row and (route["mode"]!="native" or getattr(q,"local_host",False)):
+        if hold_retry.bound(row,next_role=role) and (route["mode"]!="native" or getattr(q,"local_host",False)):
             continue
         if route["role"]!=role or route["actor"] in excluded or route["thread"] in excluded:
             continue
