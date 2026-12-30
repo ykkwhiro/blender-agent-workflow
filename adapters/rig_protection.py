@@ -132,13 +132,79 @@ _FIELD_SOCKETS = {
     "GeometryNodeInputPosition": ((), (("Position", "Vector"),)),
     "GeometryNodeSampleIndex": ((("Geometry", "Geometry"), ("Value", "Vector"), ("Index", "Int")),
                                 (("Value", "Vector"),)),
+    "ShaderNodeMix": (
+        (("Factor_Float", "FloatFactor"), ("Factor_Vector", "Vector"),
+         ("A_Float", "Float"), ("B_Float", "Float"), ("A_Vector", "Vector"), ("B_Vector", "Vector"),
+         ("A_Color", "Color"), ("B_Color", "Color"), ("A_Rotation", "Rotation"), ("B_Rotation", "Rotation")),
+        (("Result_Float", "Float"), ("Result_Vector", "Vector"),
+         ("Result_Color", "Color"), ("Result_Rotation", "Rotation"))),
     "ShaderNodeMath": ((("Value", "Float"), ("Value_001", "Float"), ("Value_002", "Float")),
                        (("Value", "Float"),)),
 }
 
 
+def position_mix(group, mix, bindings, interface, output):
+    """One uniform vector interpolation on the modifier's own point domain."""
+    import numpy as np
+    from adapters.mesh_text_runner import array, fingerprint
+
+    need(mix.data_type == "VECTOR" and mix.factor_mode == "UNIFORM" and mix.blend_type == "MIX"
+         and mix.clamp_factor and not mix.clamp_result, "RIG_MIX_SETTINGS")
+    need(len(group.nodes) == 7 and len(group.links) == 7
+         and all(not n.mute and not n.keys() for n in group.nodes), "RIG_MIX_GRAPH")
+
+    def source(socket, kind, key):
+        need(len(socket.links) == 1, "RIG_MIX_LINK")
+        link = socket.links[0]
+        need(link.from_node.bl_idname == kind and link.from_socket.identifier == key,
+             "RIG_MIX_SOURCE")
+        return link.from_node
+
+    need(list(interface.values()) == ["NodeSocketGeometry", "NodeSocketBool"]
+         and output.inputs[0].type == "GEOMETRY", "RIG_MIX_INTERFACE")
+    mesh, switch = interface
+    move = source(output.inputs[0], "GeometryNodeSetPosition", "Geometry")
+    entry = source(move.inputs["Geometry"], "NodeGroupInput", mesh)
+    need(entry.outputs[0].identifier == mesh
+         and source(move.inputs["Selection"], "NodeGroupInput", switch) == entry
+         and source(move.inputs["Position"], "ShaderNodeMix", "Result_Vector") == mix
+         and not move.inputs["Offset"].is_linked and not any(move.inputs["Offset"].default_value),
+         "RIG_MIX_POSITION")
+    source(mix.inputs[4], "GeometryNodeInputPosition", "Position")
+    attrs = []
+    for socket, kind in ((mix.inputs[0], "FLOAT"), (mix.inputs[5], "FLOAT_VECTOR")):
+        node = source(socket, "GeometryNodeInputNamedAttribute", "Attribute")
+        name = node.inputs["Name"]
+        need(node.data_type == kind and not name.is_linked and name.default_value, "RIG_MIX_ATTRIBUTE")
+        attrs.append((name.default_value, kind))
+
+    # Material-only probes otherwise see the attribute schema but not its contents.
+    values = {}
+    for obj, modifier in bindings:
+        need(type(modifier.get(switch)) is bool and not modifier.get(switch + "_use_attribute"),
+             "RIG_MIX_SELECTION")
+        for prior in obj.modifiers:
+            if prior == modifier:
+                break
+            need(prior.type != "SOLIDIFY" and not (prior.type == "NODES" and
+                 (not prior.node_group or any(n.bl_idname == "GeometryNodeRemoveAttribute"
+                                              for n in prior.node_group.nodes))), "RIG_MIX_DOMAIN")
+        hashes = []
+        for name, kind in attrs:
+            attr = obj.data.attributes.get(name)
+            need(attr and attr.domain == "POINT" and attr.data_type == kind
+                 and not attr.is_internal and not attr.is_required and name not in obj.vertex_groups
+                 and len(attr.data) == len(obj.data.vertices), "RIG_MIX_ATTRIBUTE")
+            field, width = ("value", 1) if kind == "FLOAT" else ("vector", 3)
+            buf = array(attr.data, field, width)
+            need(np.isfinite(buf).all(), "RIG_MIX_NONFINITE")
+            hashes.append(fingerprint(buf))
+        values[obj.data.name] = hashes
+    return values
+
+
 def field_guard(group, users):
-    """Protect fixed point samples on local meshes and scalar multiplication."""
+    """Protect point sampling, scalar multiplication and position interpolation."""
     import bpy
     need(not group.animation_data and not group.library and not group.override_library,
          "RIG_FIELD_GROUP")
@@ -159,6 +225,7 @@ def field_guard(group, users):
              "RIG_FIELD_LINK")
         if link.from_node.bl_idname == "NodeGroupInput":
             need(interface.get(a.identifier) == a.bl_idname, "RIG_FIELD_INTERFACE")
+    mix_values = None
     for n in group.nodes:
         kind = n.bl_idname
         if kind not in _FIELD_SOCKETS:
@@ -167,7 +234,8 @@ def field_guard(group, users):
         for sockets, schema in zip((n.inputs, n.outputs), _FIELD_SOCKETS[kind]):
             need(len(sockets) == len(schema), "RIG_FIELD_LAYOUT")
             for s, (key, typ) in zip(sockets, schema):
-                active = key != "Value_002"
+                active = (key in {"Factor_Float", "A_Vector", "B_Vector", "Result_Vector"}
+                          if kind == "ShaderNodeMix" else key != "Value_002")
                 need(s.identifier == key and s.bl_idname == "NodeSocket" + typ
                      and s.enabled == active and s.is_unavailable != active
                      and (active or not s.is_linked), "RIG_FIELD_SOCKET")
@@ -193,6 +261,8 @@ def field_guard(group, users):
                     if prior == modifier:
                         break
                     need(prior.type != "SOLIDIFY", "RIG_SAMPLE_TOPOLOGY")
+        elif kind == "ShaderNodeMix":
+            mix_values = position_mix(group, n, bindings, interface, outputs[0])
         elif kind == "ShaderNodeMath":
             need(n.operation == "MULTIPLY" and not n.use_clamp, "RIG_MATH_SETTINGS")
             for s in list(n.inputs)[:2]:
@@ -214,7 +284,10 @@ def field_guard(group, users):
                     raise ValueError("RIG_MATH_SOURCE")
     # Include link endpoints, defaults, interface and the active output even
     # on the material-only selector path where no full model audit is made.
-    return [blocks.semantic(group), outputs[0].name]
+    result = [blocks.semantic(group), outputs[0].name]
+    if mix_values is not None:
+        result.append(mix_values)
+    return result
 
 
 def signature(um):
