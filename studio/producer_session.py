@@ -4,6 +4,7 @@ Start with the operator's private config. There is no server, socket, external
 provider invocation or cache file. One caller sends one command at a time.
 """
 import argparse,json,sys,subprocess
+from time import monotonic
 from .api import data,need,sha,unique
 from .project import load
 from .issue_store import GitHub
@@ -22,6 +23,33 @@ class SessionGitHub(GitHub):
         self._committed=False
         self._committed_tip=None
         self._post_verified=False
+        self._history_calls=0
+        self._walking=False
+
+    def api(self,endpoint,method="GET",payload=None):
+        if self._walking:
+            self._history_calls+=1
+        return super().api(endpoint,method,payload)
+
+    def state_history(self,revision):
+        started=monotonic()
+        first=last=self._history_calls
+        history=super().state_history(revision)
+        while True:
+            try:
+                self._walking=True
+                item=next(history,None)
+            finally:
+                self._walking=False
+            if self._history_calls-last>=100 or (item and not item[2] and self._history_calls-first>4):
+                last=self._history_calls
+                try:
+                    print(f"history api={last-first} seconds={monotonic()-started:.2f}",file=sys.stderr,flush=True)
+                except OSError:
+                    pass  # A closed diagnostic stream cannot change the transaction.
+            if item is None:return
+            yield item
+
     def commit(self,previous,board):
         # Arm the journal only once queue validation has reached the write.
         if self.before_commit is not None:
@@ -39,6 +67,7 @@ class ProducerSession:
         self.research_only=research_only
         self._cache=ProofCache()
         self._seen_tips={}
+        self._read_proof=None
     def _check_seen(self,queue,key):
         seen=self._seen_tips.get(key)
         if not seen:return
@@ -58,7 +87,9 @@ class ProducerSession:
             need(counter>seq,"DURABLE_SEEN_TIP_FORK")
             expected=parent;counter-=1
         raise ValueError("DURABLE_SEEN_TIP_FORK")
-    def _open(self,readonly):
+    def _open(self,readonly,*,reuse=False):
+        # Consume before I/O. Failures never leave a provisional proof behind.
+        proof,self._read_proof=self._read_proof,None
         project=load(self.config)
         store=SessionGitHub(self.live and not readonly,project,self._cache)
         queue=Queue(store,research_only=self.research_only)
@@ -67,6 +98,11 @@ class ProducerSession:
         need(queue.rev is not None or not (refkey in self._seen_tips or (known and (not known.intact() or
              known.key[:2]==refkey))),"DURABLE_HISTORY_ANCHOR_REF_MISSING")
         self._check_seen(queue,refkey)
+        if reuse and proof and not known and queue.rev==proof[0] and sha(data(project.cfg))==proof[1]:
+            # Separate from the committed anchor. The verifier still rereads
+            # the tip and checks live owner receipts and migration origins.
+            store._proof_cache=ProofCache()
+            store._proof_cache.anchor=proof[2]
         return project,store,queue,refkey
     def _one(self,action,payload,*,expected=None,confirm_claim=False,precheck=None,readback=None):
         readonly=action in ("queue","check","durable-status")
@@ -74,7 +110,7 @@ class ProducerSession:
         from . import durable
         incoming = action=="durable-observe" and payload.get("state")=="terminal"
         ingress = durable.terminal_ingress(payload) if incoming else None
-        project,store,queue,refkey=self._open(readonly)
+        project,store,queue,refkey=self._open(readonly,reuse=action=="tick")
         queue._terminal_ingress = ingress
         if expected is not None:
             need((project.identity,queue.rev,queue.board["seq"],sha(data(queue.board)),sha(data(project.cfg)))==expected,
@@ -101,13 +137,15 @@ class ProducerSession:
         # A chain always proves the complete current history before reusing a
         # snapshot. No caller-supplied board, cache, chosen Issue or next job.
         from . import durable
-        project,store,q,key=self._open(True)
+        project,store,q,key=self._open(True,reuse=True)
         tip=(project.identity,q.rev,q.board["seq"],sha(data(q.board)),sha(data(project.cfg)))
         if expected is not None:need(tip==expected,"COMPLETION_SNAPSHOT_CHANGED")
         need(not q.pending_promotion,"PROMOTION_RECONCILE_REQUIRED")
         need(not q.legacy and not q.missing,"COMPLETION_QUEUE_UNCONFIRMED")
         if q.rev:durable.verify_migration_history(store,(q.rev,q.board,q.issues),drained=False)
         if q.rev:self._seen_tips[key]=tip[1:4]
+        if q.board["version"]==4 and self._cache.anchor is None and store._proof_candidate:
+            self._read_proof=(q.rev,tip[4],store._proof_candidate)
         return q,tip
     def last_tip(self,project):
         key=(project.repository,project.state_ref)
