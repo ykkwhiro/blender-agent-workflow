@@ -1271,6 +1271,15 @@ class Queue:
                 changed=x["changed"],
                 worker_job=r["job"],
             )
+            if self.project.whole(r["scope"]) and any(
+                    s["type"]=="material" for s in self.project.model["resources"].values()):
+                from .whole_dependency_migration import pre_review
+                self.store.verify_candidate(r["candidate"], self.basis)
+                proof=pre_review(self.project,self.model,r["candidate"])
+                r["whole_preflight"]=proof
+                if proof["error"]:
+                    r["reason"]="WHOLE_PREFLIGHT "+proof["error"]
+                    return self.end(r,"held","finish")
             return self.end(r, "review_wait", "finish")
         need(x["verdict"] in ("pass", "hold", "revise"), "INVALID_VERDICT")
         if x["verdict"] == "pass":

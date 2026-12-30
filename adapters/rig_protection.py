@@ -127,6 +127,96 @@ def pose(o):
                      blocks.rna(b.color),custom(b)])
     return [fields(p,("bones","ik_param","animation_visualization")),rows]
 
+# Blender 4.3 field subset. Identifiers are RNA keys, not translated labels.
+_FIELD_SOCKETS = {
+    "GeometryNodeInputPosition": ((), (("Position", "Vector"),)),
+    "GeometryNodeSampleIndex": ((("Geometry", "Geometry"), ("Value", "Vector"), ("Index", "Int")),
+                                (("Value", "Vector"),)),
+    "ShaderNodeMath": ((("Value", "Float"), ("Value_001", "Float"), ("Value_002", "Float")),
+                       (("Value", "Float"),)),
+}
+
+
+def field_guard(group, users):
+    """Protect fixed point samples on local meshes and scalar multiplication."""
+    import bpy
+    need(not group.animation_data and not group.library and not group.override_library,
+         "RIG_FIELD_GROUP")
+    bindings = [(o, m) for o in users if isinstance(o, bpy.types.Object)
+                for m in o.modifiers if m.type == "NODES" and m.node_group == group]
+    need(bindings and {o for o, m in bindings} == set(users)
+         and all(o.type == "MESH" and not o.library and not o.data.library
+                 and not o.override_library and not o.data.override_library for o, m in bindings),
+         "RIG_FIELD_USERS")
+    interface = {s.identifier: s.socket_type for s in group.interface.items_tree
+                 if s.item_type == "SOCKET" and s.in_out == "INPUT"}
+    outputs = [n for n in group.nodes if n.bl_idname == "NodeGroupOutput" and n.is_active_output]
+    need(len(outputs) == 1, "RIG_FIELD_OUTPUT")
+    for link in group.links:
+        a, b = link.from_socket, link.to_socket
+        need(link.is_valid and not link.is_muted and a.enabled and b.enabled
+             and not a.is_unavailable and not b.is_unavailable and a.type == b.type,
+             "RIG_FIELD_LINK")
+        if link.from_node.bl_idname == "NodeGroupInput":
+            need(interface.get(a.identifier) == a.bl_idname, "RIG_FIELD_INTERFACE")
+    for n in group.nodes:
+        kind = n.bl_idname
+        if kind not in _FIELD_SOCKETS:
+            continue
+        need(not n.mute and not n.keys(), "RIG_FIELD_NODE")
+        for sockets, schema in zip((n.inputs, n.outputs), _FIELD_SOCKETS[kind]):
+            need(len(sockets) == len(schema), "RIG_FIELD_LAYOUT")
+            for s, (key, typ) in zip(sockets, schema):
+                active = key != "Value_002"
+                need(s.identifier == key and s.bl_idname == "NodeSocket" + typ
+                     and s.enabled == active and s.is_unavailable != active
+                     and (active or not s.is_linked), "RIG_FIELD_SOCKET")
+        if kind == "GeometryNodeSampleIndex":
+            geometry, value, index = n.inputs
+            need(n.data_type == "FLOAT_VECTOR" and n.domain == "POINT" and not n.clamp,
+                 "RIG_SAMPLE_SETTINGS")
+            need(len(geometry.links) == 1 and geometry.links[0].from_node.bl_idname == "NodeGroupInput"
+                 and len(value.links) == 1 and value.links[0].from_node.bl_idname == "GeometryNodeInputPosition"
+                 and not index.is_linked, "RIG_SAMPLE_SOURCE")
+            # A modifier passes its mesh to the first group input only.
+            # Additional geometry sockets can be valid links carrying no mesh.
+            source = geometry.links[0]
+            first = next(iter(interface), None)
+            need(interface.get(first) == "NodeSocketGeometry"
+                 and source.from_socket.identifier == first
+                 and source.from_socket == source.from_node.outputs[0],
+                 "RIG_SAMPLE_MESH_INPUT")
+            for o, modifier in bindings:
+                need(0 <= index.default_value < len(o.data.vertices), "RIG_SAMPLE_INDEX")
+                # A solidify modifier can change the point domain before sampling.
+                for prior in o.modifiers:
+                    if prior == modifier:
+                        break
+                    need(prior.type != "SOLIDIFY", "RIG_SAMPLE_TOPOLOGY")
+        elif kind == "ShaderNodeMath":
+            need(n.operation == "MULTIPLY" and not n.use_clamp, "RIG_MATH_SETTINGS")
+            for s in list(n.inputs)[:2]:
+                if not s.is_linked:
+                    continue
+                source = s.links[0].from_node
+                if source.bl_idname == "GeometryNodeInputNamedAttribute":
+                    name = source.inputs["Name"]
+                    need(not name.is_linked and source.data_type == "FLOAT", "RIG_FIELD_ATTRIBUTE")
+                    for o, _ in bindings:
+                        attr = o.data.attributes.get(name.default_value)
+                        need(attr and attr.domain == "POINT" and attr.data_type == "FLOAT",
+                             "RIG_FIELD_ATTRIBUTE")
+                elif source.bl_idname == "NodeGroupInput":
+                    key = s.links[0].from_socket.identifier
+                    need(all(key in m and not m.get(key + "_use_attribute") for _, m in bindings),
+                         "RIG_FIELD_PARAMETER")
+                else:
+                    raise ValueError("RIG_MATH_SOURCE")
+    # Include link endpoints, defaults, interface and the active output even
+    # on the material-only selector path where no full model audit is made.
+    return [blocks.semantic(group), outputs[0].name]
+
+
 def signature(um):
     import bpy
     need(bpy.app.version[:2]==(4,3),"RIG_UNVERIFIED_BLENDER_VERSION")
@@ -147,9 +237,13 @@ def signature(um):
                  "GeometryNodeInputNamedAttribute","GeometryNodeRemoveAttribute",
                  "GeometryNodeSetPosition","GeometryNodeSetShadeSmooth",
                  "NodeGroupInput","NodeGroupOutput","ShaderNodeVectorMath"}
+    guarded_fields = {}
     for g in b.node_groups:
         if g.bl_idname=="GeometryNodeTree":
-            need(all(n.bl_idname in known_nodes for n in g.nodes),"RIG_GEOMETRY_NODE_UNSUPPORTED")
+            need(all(n.bl_idname in known_nodes or n.bl_idname in _FIELD_SOCKETS for n in g.nodes),
+                 "RIG_GEOMETRY_NODE_UNSUPPORTED")
+            if any(n.bl_idname in _FIELD_SOCKETS for n in g.nodes):
+                guarded_fields[g.name] = field_guard(g, um.get(g, ()))
     # Entire skin/shape metadata is protected, not merely the current edit's
     # local halo. A whole-model change to a remote weight or shape-key
     # structure must invalidate all old typed plans before any write.
@@ -193,7 +287,8 @@ def signature(um):
             list(o.delta_rotation_quaternion),list(o.delta_scale),custom(o),
             [(g.name,g.index,g.lock_weight) for g in o.vertex_groups],slots,
             [blocks.rna(m) for m in o.modifiers],pose(o) if o.pose else None]
-    return sha(data({"actions":{x.name:action(x) for x in b.actions},
+    return sha(data({**({"geometry_fields": guarded_fields} if guarded_fields else {}),
+                     "actions":{x.name:action(x) for x in b.actions},
                      "armatures":{x.name:armature(x) for x in b.armatures},
                      "animation":animation,"objects":objects,"mesh_skin":mesh_skin,
                      "scene_frames":{s.name:[s.frame_current,s.frame_subframe] for s in b.scenes}}))

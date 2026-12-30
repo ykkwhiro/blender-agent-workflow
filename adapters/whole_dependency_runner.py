@@ -13,7 +13,28 @@ if req.get("selectors_only"):
     # Do not impose this migration's extra geometry/dynamic policy restrictions
     # on unrelated existing whole operations.
     um,deps=blocks.graph()
-    result={k:blocks.state(s,um,deps) for k,s in req["resources"].items() if s["type"]=="material"}
+    result={}
+    for key, spec in req["resources"].items():
+        if spec["type"] != "material":
+            continue
+        try:
+            result[key]=blocks.state(spec,um,deps)
+        except ValueError as exc:
+            if not req.get("pre_review"):
+                raise
+            # Keep the existing paired dependency migration available. It
+            # still requires a separate approved migration after review.
+            code=str(exc).split(" ",1)[0]
+            if code=="BLOCK_DEPENDENCY_CHANGED" and req.get("allow_additions"):
+                obj=blocks.lookup(spec)
+                ids=sorted(blocks.ident(d) for d in blocks.closure(obj,deps))
+                uv=sorted(blocks.uv_dependencies(obj,um,deps))
+                if set(spec["dependencies"]) < set(ids) and set(spec["uv_groups"]) <= set(uv):
+                    result[key]=blocks.state(dict(spec,dependencies=ids,uv_groups=uv),um,deps)
+                    result[key]["migration_required"]=True
+                    continue
+            result={"incompatible":code if code.isidentifier() else "SELECTOR_INVALID"}
+            break
     Path(req["receipt"]).write_bytes(data(result))
     sys.exit(0)
 need(not bpy.data.libraries and not bpy.utils.blend_paths(absolute=False,packed=False,local=False),"DEPENDENCY_EXTERNAL_REFERENCE")
