@@ -17,11 +17,15 @@ class SessionGitHub(GitHub):
         self._proof_cache=cache
         self._proof_candidate=None
         self._proof_stats=None
+        self.before_commit=None
         self._cas_ack=None
         self._committed=False
         self._committed_tip=None
         self._post_verified=False
     def commit(self,previous,board):
+        # Arm the journal only once queue validation has reached the write.
+        if self.before_commit is not None:
+            self.before_commit()
         tip=super().commit(previous,board)
         self._cas_ack=previous
         self._committed=True
