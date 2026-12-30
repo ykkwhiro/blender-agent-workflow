@@ -177,7 +177,80 @@ def report(h,job,reply=None):
     return record | dict(job=job,requested_model=hold_retry.MODEL)
 
 
-def complete_study(h,job,evidence):
+def check_binding(h,contract,stamp):
+    job = contract["job"]
+    for key in ("launch-"+job,"relay-turn-"+stamp["turn_sha256"]):
+        saved = h.db.execute("SELECT digest FROM events WHERE project=? AND id=?",
+                             (h.project,key)).fetchone()
+        need(saved and saved[0]==sha(data(contract)),"WORK_STUDY_BINDING")
+
+
+
+def reconcile_study(h, event, expected, verify):
+    """Sole stopped writer. Only a previously admitted v4 study may resume."""
+    from studio import ledger
+    job = event["body"]["terminal"]["job"]
+    stamp = event["body"]["terminal"]["study_receipt"]
+    key = (h.project, event["id"], sha(data(event)))
+    with h.db:
+        h.db.execute("BEGIN IMMEDIATE")
+        old = h.db.execute("SELECT result FROM events WHERE project=? AND id=? AND digest=?", key).fetchone()
+        need(old, "STUDY_ORIGINAL_EVENT_REQUIRED")
+        if old[0] is not None:
+            return json.loads(old[0]) | dict(duplicate=True, notification=None)
+        need(h.db.execute("SELECT id FROM events WHERE project=? AND result IS NULL",
+                          (h.project,)).fetchall()==[(event["id"],)], "HOST_RECONCILE_REQUIRED")
+        q, tip = h.snapshot()
+        need(q.board["version"]==4 and h.dispatch["max_steps"]==0, "STUDY_LEDGER_REQUIRED")
+        folder = q.store.model.root / "ledger-witness-v4"
+        prefix = "ack-" + sha(data([q.project.repository, q.project.state_ref])) + "-"
+        # The v4 writer fsyncs a witness before attempting a ref update. An
+        # unacknowledged attempt cannot be treated as proof of non-application.
+        acks = {p.read_bytes() for p in folder.glob(prefix+"*")}
+        for path in folder.iterdir():
+            if len(path.name)==40:
+                raw = path.read_bytes()
+                if json.loads(raw)[:2]==[h.project,q.project.state_ref]:
+                    need(raw in acks, "STUDY_UNACKNOWLEDGED_WRITE")
+        def confirmed(current):
+            ack = folder / (prefix+str(current.board["seq"]))
+            need(ack.read_bytes()==(folder/current.rev).read_bytes(), "STUDY_ACK_REQUIRED")
+        confirmed(q)
+        applied = q.rev != expected
+        if not applied:
+            terminal = verify(q)
+            step = completion._chain(h.session,q,tip,completion.policy(h.dispatch,q),
+                                     "work_study",dict(terminal=terminal),
+                                     reserve_only=True,study_check=verify)
+            need(step.get("completion_confirmed") and not step.get("reconcile"), "STUDY_RECONCILE_REQUIRED")
+            q,tip = h.snapshot()
+            confirmed(q)
+        history = q.store.state_history(q.rev)
+        _, board, parent = next(history)
+        need(parent==expected and board==q.board, "STUDY_TIP_CHANGED")
+        _, previous, _ = next(history)
+        need(previous["version"]==4 and previous["seq"]+1==board["seq"], "STUDY_PARENT")
+        ledger.edge(q.project,parent,previous,board,q.issues)
+        row, = [r for r in q.rows.values() if r["job"]==job]
+        prior = ledger.receipt(previous,previous["heads"][row["issue"]],q.project)
+        need(prior["thread"]==report(h,job)["thread"] and prior["state"]=="running" and prior["job"]==job
+             and prior["role"]=="research" and prior.get("study_only")
+             and prior["thread"]==row["thread"] and row["seq"]==board["seq"]
+             and row["event"]=="finish" and row["released"] and job not in q.active_rows
+             and row.get("work_study_v1")==stamp, "STUDY_RECEIPT_CHANGED")
+        check_binding(h,dict(project=h.project,job=job,thread=prior["thread"],role=prior["role"],
+                             row_seq=prior["seq"],row_receipt=durable.receipt(q,prior)),stamp)
+        h.session.snapshot(expected=tip)
+        reply = dict(completion_confirmed=True,study_receipt=stamp,seq=row["seq"],state=row["state"],
+                     released=True,duplicate=applied,notification=None,provider_invoked=False,
+                     launch=False,run=False,reason="already_applied" if applied else "recovered")
+        h.db.execute("DELETE FROM questions WHERE project=? AND job=?", (h.project,job))
+        h.db.execute("UPDATE events SET result=? WHERE project=? AND id=? AND digest=? AND result IS NULL",
+                     (data(reply).decode(),*key))
+        return reply
+
+
+def complete_study(h,job,evidence,*,expected=None):
     """Sole host imports its own official Work observations, never a worker attestation."""
     from datetime import datetime, UTC
     from launcher.ticket_context import result
@@ -219,7 +292,8 @@ def complete_study(h,job,evidence):
 
     # Check the host's observation once, before potentially long ledger reads.
     # Do not replace the original completion time or refresh an old observation.
-    durable.observed_time(evidence["observed_at"])
+    # Recovery requires the identical digest already fenced after fresh ingress.
+    durable.observed_time(evidence["observed_at"],enforce_fresh=expected is None)
     started = instant(end["startedAt"])
     need(started<=instant(end["completedAt"])<=instant(evidence["observed_at"]),"WORK_STUDY_TIME")
     stamp = dict(requested_model=model,actual_model=None,model_verified=False,
@@ -237,10 +311,7 @@ def complete_study(h,job,evidence):
              and row["role"]=="research" and row.get("study_only") and not row.get("study")
              and contract["thread"]==thread and instant(row["at"])<=started
              and work_routes.pinned(q,row)["mode"]=="native", "WORK_STUDY_JOB")
-        for key in ("launch-"+job,"relay-turn-"+stamp["turn_sha256"]):
-            saved = h.db.execute("SELECT digest FROM events WHERE project=? AND id=?",
-                                 (h.project,key)).fetchone()
-            need(saved and saved[0]==sha(data(contract)),"WORK_STUDY_BINDING")
+        check_binding(h,contract,stamp)
         n = row["issue"]
         marker = row[hold_retry.FIELD]
         need(row["basis"]==q.basis and marker["source"]==q.info[n]["source"]
@@ -274,7 +345,8 @@ def complete_study(h,job,evidence):
 
     event = dict(version="host-event.v1",project=h.project,id="result-"+job,type="terminal",
                  body=dict(terminal=dict(job=job,study_receipt=stamp)))
-    reply = h._handle(event,study_check=verify)
+    reply = (h._handle(event,study_check=verify) if expected is None else
+             reconcile_study(h,event,expected,verify))
     return reply | dict(job=job,study_receipt=stamp,
                         status="study_received" if reply.get("completion_confirmed") else "reconcile")
 
@@ -294,6 +366,8 @@ def main(argv=None):
     action.add_argument("--status",metavar="JOB")
     action.add_argument("--complete-study",metavar="JOB",
                         help="Sole producer only. Import verified idle Work send and same-turn study from stdin")
+    action.add_argument("--reconcile-study",nargs=3,metavar=("JOB","PREVIOUS_REV","SAVED_EVIDENCE"),
+                        help="Stopped sole writer only. Reconcile a fenced v4 Work study from original evidence")
     args = parser.parse_args(argv)
     project = load(args.config)
     if args.preview or args.approved:
@@ -306,12 +380,16 @@ def main(argv=None):
         out = preview(q,root)
     else:
         need(args.live,"RELAY_LIVE_REQUIRED")
-        with os.fdopen(os.open(args.journal,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),"r+b") as lock:
+        flags = os.O_RDWR | os.O_NOFOLLOW | (0 if args.reconcile_study else os.O_CREAT)
+        with os.fdopen(os.open(args.journal,flags,0o600),"r+b") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             policy = dict(native_roles=["research"],durable_actors=[],max_steps=0,allow_review_pass=False)
             h = EventHost(ProducerSession(args.config,True),project.identity,policy,args.journal)
             try:
-                if args.complete_study:
+                if args.reconcile_study:
+                    job,rev,path = args.reconcile_study
+                    out = complete_study(h,job,jsonfile(path),expected=rev)
+                elif args.complete_study:
                     out = complete_study(h,args.complete_study,json.load(sys.stdin,object_pairs_hook=unique))
                 elif args.approved:
                     out = issue(h,jsonfile(args.approved),root,args.reserve_bytes)
