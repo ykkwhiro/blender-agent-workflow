@@ -310,6 +310,7 @@ def supersede(q, head):
 
 def job(q,r):
     return dict(job=r["job"],role="inspection",issue=r["issue"],event=r["event"],perspective=r["perspective"],
+                priorities=list(q.project.priorities),max_findings=q.project.workflow["max_findings"],
                 base=r["basis"]["commit"],basis=r["basis"],base_branch=r["basis"]["branch"],
                 model_sha256=r["basis"]["model_sha256"],allow_edit=False,
                 finish_fields=["findings"],model_edits_require_grant=True) | (

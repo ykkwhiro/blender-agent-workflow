@@ -96,15 +96,23 @@ def edge(project,before,after):
 
 def register(q,x):
     from . import durable
-    need(q.project.workflow and not q.research_only and q.rev and q.board["version"] in (3,4),
+    need(q.project.workflow and not q.research_only and q.board["version"] in (3,4),
          "INSPECTION_WORKFLOW_REQUIRED")
     need(set(x)=={"basis","perspective","inputs"} and x["perspective"] in q.project.workflow["perspectives"],
          "INSPECTION_REQUEST")
     need(data(x["basis"])==data(q.basis),"INSPECTION_BASIS_CHANGED")
     inputs,h=manifest(x["inputs"])
     key=event_id(q.basis,x["perspective"],h)
-    durable.verify_migration_history(q.store,(q.rev,q.board,q.issues),drained=False)
     q.store.authorize()
+    if q.rev is None:
+        from .receipt_repair import canonical_root
+        canonical_root(q,q.board)
+        q.model.verify_source(q.store.api,q.basis)
+        verify_files(q,dict(inputs=inputs))
+        q.rev=q.store.commit(None,q.board)
+        rev,root=q.store.board()
+        need(rev==q.rev and data(root)==data(q.board),"INSPECTION_ROOT_READBACK")
+    durable.verify_migration_history(q.store,(q.rev,q.board,q.issues),drained=False)
     reply=dict(event=key,inputs_sha256=h,launch=False,run=False)
     if key in q.inspections:
         row=q.inspections[key]

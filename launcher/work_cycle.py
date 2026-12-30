@@ -9,7 +9,7 @@ from pathlib import Path
 
 from launcher import cold_handoff
 from launcher.event_host import EventHost
-from studio import completion, durable, inspection_flow, human_notify, monitor, operations, quality_report, work_routes
+from studio import completion, durable, human_notify, monitor, operations, quality_report, work_routes
 from studio.api import data, need, sha
 from studio.producer_session import ProducerSession
 from studio.project import load
@@ -63,7 +63,7 @@ class WorkCycle:
         r = q.active_rows[job]
         if r.get("planning"):
             return "continuation_required"
-        review = brief = reader = None
+        review = None
         if role == "review":
             j = q.job(r)
             pin_receipt = j["quality_receipt_sha256"]
@@ -73,12 +73,7 @@ class WorkCycle:
             if review["status"] != "ready":
                 return review.get("reason","review_inputs_required")
         else:
-            if role == "inspection":
-                brief,reader = port.inspection_inputs(inspection_flow.job(q,r))
-                if brief is None:
-                    return "inspection_inputs_required"
-            check = h.admit(offer,brief,read=reader,
-                            never_dispatched=port.never_dispatched(offer) is True)
+            check = h.admit(offer,never_dispatched=port.never_dispatched(offer) is True)
             if check["status"] != "ready":
                 return "needs_input"
         parent, reserve = port.workspace(offer)
@@ -113,7 +108,7 @@ class WorkCycle:
                          lambda k:review["paths"][k].read_bytes(),parent,reserve_bytes=reserve)
             packet = review["packet"]
         else:
-            staged = h.stage_started(start,brief,q.model.path(q.basis),reader,parent,reserve_bytes=reserve)
+            staged = h.stage_ticket(start,parent,reserve_bytes=reserve)
             packet = staged.get("packet")
         if staged["status"] != "ready":
             return "awaiting_confirmed_stop"

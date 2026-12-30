@@ -5,7 +5,7 @@ import secrets
 from copy import deepcopy
 
 from studio import completion, durable, inspection_flow, work_routes, ticket_links
-from launcher.ticket_context import context
+from launcher.ticket_context import binding_for, context
 from studio.api import data, need, sha
 
 
@@ -43,7 +43,7 @@ class EventHost:
 
     @staticmethod
     def _reader(q, job):
-        files = job["role_inputs"].get("files",{})
+        files = binding_for(job).get("files",{})
         return lambda key: ticket_links.file(q,files[key]["path"]).read_bytes()
 
     def prepare_context(self, job, brief, *, read=None):
@@ -202,6 +202,7 @@ class EventHost:
                 continue
             route = work_routes.pinned(q, row)
             offers.append(dict(job=row["job"], role=row["role"], claim_seq=row["seq"],
+                               **({"task":"plan"} if row["role"]=="research" and row.get("study") else {}),
                                claim_receipt=durable.receipt(q, row), work_assignment=route,
                                status="policy_hold" if not self._allowed(route) else
                                "needs_input" if row["job"] in questions else

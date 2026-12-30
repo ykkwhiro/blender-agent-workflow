@@ -487,6 +487,8 @@ class Queue:
         if r["role"] == "research":
             if research_evidence.active(r):
                 job = research_evidence.describe(self, r, out)
+                if r.get("study"):
+                    job["study"] = r["study"]
                 return job
             if r["job"]=="preview" and (self.project.cfg.get(research_intake.FLAG)
                     or n in self.sources or research_evidence.REGISTRY in self.board):
@@ -1001,6 +1003,12 @@ class Queue:
                 self.prepare_quality(r)
             if r.get("ticket_study") and r["role"]=="research":
                 r["research_inputs"] = research_evidence.capture(self,r,None)
+                # A separate read-only assignment consumes this ticket's verified study.
+                if o.get("task")=="plan":
+                    need(research_evidence.current(self,old,old["study_inputs"]),"STUDY_CHANGED")
+                    r.update(study=old["study"],researcher=old["researcher"])
+                elif route["mode"]=="native" and getattr(self,"_work_policy",None):
+                    r["study_only"]=True
             elif r["role"] in ("research","screen") or direct_worker.planning(r):
                 if self.project.workflow:
                     # Freeze the already-confirmed comparison cohort. Later
@@ -1318,8 +1326,10 @@ class Queue:
     def prepared(self, r, x):
         study = r.get("ticket_study")
         if study:
-            need(research_evidence.active(r) and x.get("verdict") in ("ready","hold") and
+            need(research_evidence.active(r) and x.get("verdict") in ("ready","hold","studied") and
                  not {"decision","comparison","target"}.intersection(x), "TICKET_STUDY_RESULT")
+            if r.get("study_only"):
+                need(x["verdict"] in ("studied","hold"),"STUDY_ONLY")
             item = description(r["issue"],self.info[r["issue"]],self.project)
             item.update(priority=r["priority"],queued=1,inspector="inspection")
         else:
@@ -1334,6 +1344,17 @@ class Queue:
             if x["verdict"] == "hold":
                 r.update(researcher=r["thread"], reason=text(x["reason"]))
                 return self.end(r, "held", "finish")
+            if study and x["verdict"]=="studied":
+                need("study" not in r and set(x)=={"job","thread","verdict","reason","reference",research_evidence.FIELD},
+                     "STUDY_FIELDS")
+                proof = research_evidence.prepare(self,r,x)
+                if not proof:
+                    r["reason"]="Required research evidence changed."
+                    return self.end(r,"discovered","stale_research")
+                r.update(study=dict(reference=text(x["reference"]),findings=text(x["reason"])),
+                         researcher=r["thread"],study_inputs=proof,
+                         research_validation={research_evidence.FIELD:deepcopy(x[research_evidence.FIELD])})
+                return self.end(r,"discovered","finish")
             info = self.info[r["issue"]]
             condition = ticket_links.acceptance(info,x)
             if (study or "ticket" in info or "acceptance" in x) and not condition:
@@ -1378,7 +1399,10 @@ class Queue:
             r.update(researcher=r["thread"], reason=text(x["reason"]))
             return self.end(r, "held", "finish")
         if study:
-            r["researcher"]=r["thread"]
+            if r.get("study"):
+                r["planned_by"]=r["thread"]
+            else:
+                r["researcher"]=r["thread"]
         elif self.project.workflow:
             need(r.get("screen_actor") and r.get("screen_source")==r["source"] and r.get("match") in ("new","recurrence"),"SCREEN_REQUIRED")
             need(x["verdict"]=="different" and not x.get("target"),"RESEARCH_MUST_NOT_SCREEN")

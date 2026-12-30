@@ -244,11 +244,19 @@ def describe(q, row, out):
     fields.update(vertex_request={"type": "object"}, target={"type": "null"})
     if row.get("ticket_study"):
         fields.pop("target")
-    if not ticket_links.acceptance(q.info[row["issue"]]):
+    if row.get("study_only"):
+        out["finish_fields"]=["verdict","reason","reference",FIELD]
+        for name in ("method","scope","operation_types","vertex_request"):
+            fields.pop(name,None)
+        fields["verdict"]={"enum":["studied","hold"]}
+        schema["if"]["properties"]["verdict"]["const"]="studied"
+        schema["then"]["required"]=out["finish_fields"]
+    elif not ticket_links.acceptance(q.info[row["issue"]]):
         fields["acceptance"] = fields["method"]
         if row.get("ticket_study") or "ticket" in q.info[row["issue"]]:
             schema["then"]["required"].append("acceptance")
-        contract["instructions"] += " Specify the target, measurement and pass criterion in acceptance, or hold."
+        if not row.get("ticket_study") or row.get("study"):
+            contract["instructions"] += " Specify the target, measurement and pass criterion in acceptance, or hold."
     schema["additionalProperties"] = False
     return out
 

@@ -93,10 +93,14 @@ def choose(q, option, policy=None):
     role = option["role"]
     excluded = {row.get(k) for k in ("worker","researcher","screen_actor","planned_by")} if role=="review" else set()
     if role=="research":
+        if option.get("task")=="plan":
+            excluded.add(row.get("researcher"))
         from .research_intake import source
         excluded.update((None if source(row) else row.get("screen_actor"),row.get("planned_by")))
     if role=="worker":
         excluded.update((row.get("screen_actor"),row.get("researcher")))
+        if row.get("study"):
+            excluded.add(row.get("planned_by"))
     for route in q.work_routes:
         if route["role"]!=role or route["actor"] in excluded or route["thread"] in excluded:
             continue

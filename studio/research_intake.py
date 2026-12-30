@@ -45,12 +45,20 @@ def index(q):
         n = opt["issue"]
         old = q.rows.get(n,{})
         try:
-            if opt["role"]=="research":
+            if opt["role"]=="inspection":
+                event=q.inspections[opt["event"]]
+                if event["basis"]!=q.basis or not event.get("inputs",{}).get("conditions"):
+                    continue
+            elif opt["role"]=="research":
                 probe = dict(issue=n, role="research", job="0"*32, basis=q.basis,
                              ticket_study=True, prior_plan=old.get("plan") or old.get("prior_plan"))
                 if old.get("match")=="recurrence":
                     probe.update(match="recurrence",related=old["related"])
                 evidence.capture(q,probe,None)
+                if (old.get("study") and old["state"]=="discovered" and old.get("event")=="finish"
+                        and old["source"]==q.info[n]["source"] and old["basis"]==q.basis
+                        and evidence.current(q,old,old["study_inputs"])):
+                    opt["task"]="plan"
             elif opt["role"]=="worker":
                 # plan_inputs.current already verified the linked files and hashes.
                 fields = missing(q,old)
