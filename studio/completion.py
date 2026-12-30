@@ -119,10 +119,13 @@ def complete(session,q,tip,x,*,fence=None,arrival=None):
     return _chain(session,q,tip,p,kind,x,reserve_only=fence is not None,arrival=arrival)
 
 
-def reserve_next(session, dispatch, expected):
+def reserve_next(session, dispatch, expected, *, selection=None):
     """Sole host only. Reuse normal dispatch, stop before any provider intent."""
     need(session.live and not session.research_only,"COMPLETION_REQUIRES_LIVE_PRODUCER")
     q,tip=session.snapshot()
+    if selection is not None and q.rev is not None and tip != expected:
+        # Another worker won before our first possible write.
+        return {"reason": "ticket_changed"}
     # Before the first CAS, initial inspection times are generated per read.
     # Permit only the same empty origin, never an existing or changed tip.
     if q.rev is None:
@@ -130,10 +133,10 @@ def reserve_next(session, dispatch, expected):
              "COMPLETION_SNAPSHOT_CHANGED")
     else:
         need(tip==expected,"COMPLETION_SNAPSHOT_CHANGED")
-    return _chain(session,q,tip,policy(dispatch,q),None,{})
+    return _chain(session,q,tip,policy(dispatch,q),None,{},selection=selection)
 
 
-def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=None):
+def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=None,selection=None):
     project=q.project
     o,c,t=x.get("observation"),x.get("callback"),x.get("terminal")
     out={"project":project.identity,"completion_confirmed":False,"launch":False,"run":False,"steps":[]}
@@ -182,6 +185,8 @@ def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=
                     q,tip=session.snapshot(expected=tip)
             if kind is None and q.rev is None:
                 tip=None
+            if selection is not None and not selection.bind(q):
+                return stop("ticket_changed")
             head=q.eligible[0] if q.eligible else None
             work_routes.restrict(q,p)
             status=q.status();next_=status["next"]
@@ -205,6 +210,8 @@ def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=
                     need(current.rev is None and current.board["seq"]==0
                          and current.project.identity==project.identity
                          and data(current.project.cfg)==data(project.cfg),"COMPLETION_SNAPSHOT_CHANGED")
+                if selection is not None:
+                    need(selection.bind(current), "COMPLETION_TICKET_CHANGED")
                 work_routes.restrict(current,p)
                 if not pending:
                     need(work_routes.choose(current,next_,p)==route, "COMPLETION_ROUTE_CHANGED")
@@ -227,6 +234,8 @@ def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=
                 # supersede an inspection or hold a conflicted integration.
                 # Stop if the transition made no progress.
                 if tick.get("seq")==status["seq"]:return stop("no_progress")
+                if selection is not None:
+                    return stop("ticket_changed")
                 phase="dispatch";continue
             phase="claim_readback"
             current,tip=session.snapshot(expected=tip);row=current.active_rows.get(tick.get("job_id"))

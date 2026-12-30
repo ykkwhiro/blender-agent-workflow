@@ -2,7 +2,7 @@
 import re
 from collections import Counter
 
-from . import durable
+from . import durable, tickets
 from .api import data, need, sha
 
 
@@ -63,9 +63,16 @@ def available(q, *, exclude=None):
                      and type(e.get("thread")) is str and e.get("enabled") is True)
     result = []
     for actor, e in raw.items():
+        if type(e) is dict and "stages" in e:
+            stages = e["stages"]
+            if (not q.project.cfg.get("research_intake_v1") or e.get("mode") != "native"
+                    or e.get("role") != "research" or type(stages) is not list or not stages
+                    or not all(s in ("research", "plan") for s in stages)
+                    or len(stages) != len(set(stages))):
+                continue
         if not (type(actor) is str and re.fullmatch(r"[A-Za-z0-9_.:-]{1,125}",actor)
                 and actor!="inspection" and type(e) is dict
-                and set(e)=={"project","role","mode","thread","input","output","enabled"}
+                and set(e)-{"stages"}=={"project","role","mode","thread","input","output","enabled"}
                 and e["project"]==q.project.identity and e["role"] in q.project.roles
                 and e["enabled"] is True and durable.ident(e["thread"])
                 and counts[e["thread"]]==1 and all(e[k]==v for k,v in formats(e["role"]).items())):
@@ -88,7 +95,7 @@ def available(q, *, exclude=None):
     return sorted(result,key=lambda r:(r["mode"]!="durable",r["actor"]))
 
 
-def choose(q, option, policy=None):
+def choose(q, option, policy=None, *, only=None):
     row = q.rows.get(option["issue"], {})
     role = option["role"]
     excluded = {row.get(k) for k in ("worker","researcher","screen_actor","planned_by")} if role=="review" else set()
@@ -102,6 +109,10 @@ def choose(q, option, policy=None):
         if row.get("study"):
             excluded.add(row.get("planned_by"))
     for route in q.work_routes:
+        if only is not None and route != only:
+            continue
+        if "stages" in route and tickets.stage(option) not in route["stages"]:
+            continue
         if "astra_retry_v1" in row and (route["mode"]!="native" or getattr(q,"local_host",False)):
             continue
         if route["role"]!=role or route["actor"] in excluded or route["thread"] in excluded:

@@ -18,7 +18,7 @@ from .issue_store import GitHub, encode, read_records
 from .project import load, DEFAULT_PATH
 from .scheduler import admit, max_effective
 from .ledger import views as ledger_views
-from . import review_reservation, promotion, research_evidence, research_intake
+from . import review_reservation, promotion, research_evidence, research_intake, tickets
 from .capabilities import describe
 from adapters import dynamic_vertices as dynamic
 
@@ -565,6 +565,7 @@ class Queue:
         return {
             "version": 2,
             "board_version": self.board["version"],
+            **({"ticket_progress": tickets.describe(self)} if self.project.cfg.get(research_intake.FLAG) else {}),
             **(ledger_views(self.board, self.archived) if self.board["version"] == 4 else {}),
             "repo": self.project.repository,
             "project":self.project.identity,
@@ -1011,7 +1012,9 @@ class Queue:
                 if o.get("task")=="plan":
                     need(research_evidence.current(self,old,old["study_inputs"]),"STUDY_CHANGED")
                     r.update(study=old["study"],researcher=old["researcher"])
-                elif route["mode"]=="native" and getattr(self,"_work_policy",None):
+                else:
+                    # A ticket's stage is independent of the transport and caller.
+                    # An initial study can only record sources/findings or hold.
                     r["study_only"]=True
             elif r["role"] in ("research","screen") or direct_worker.planning(r):
                 if self.project.workflow:
@@ -1351,6 +1354,8 @@ class Queue:
                  not {"decision","comparison","target"}.intersection(x), "TICKET_STUDY_RESULT")
             if r.get("study_only"):
                 need(x["verdict"] in ("studied","hold"),"STUDY_ONLY")
+            elif r.get("study"):
+                need(x["verdict"] in ("ready","hold"),"PLAN_ONLY")
             item = description(r["issue"],self.info[r["issue"]],self.project)
             item.update(priority=r["priority"],queued=1,inspector="inspection")
         else:
