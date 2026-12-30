@@ -1107,7 +1107,7 @@ class Queue:
                      "ASTRA_TERMINAL_REQUIRED")
             else:
                 need(r["role"]=="research" and r.get("study_only") and not r.get("study")
-                     and r["job"]==study["job"] and x.get("verdict")=="studied"
+                     and r["job"]==study["job"] and x.get("verdict") in ("studied","hold")
                      and study["study_receipt"]["requested_model"]==hold_retry.request(r)==hold_retry.MODEL,
                      "WORK_STUDY_ONLY")
                 r["work_study_v1"]=study["study_receipt"]

@@ -201,7 +201,7 @@ def complete_study(h,job,evidence):
          "WORK_STUDY_ADMISSION")
     need(set(end)=={"threadId","turnId","status","startedAt","completedAt","answer"}
          and end["threadId"]==thread and end["turnId"]==turn and end["status"]=="completed"
-         and type(end["answer"]) is dict and end["answer"].get("verdict")=="studied",
+         and type(end["answer"]) is dict and end["answer"].get("verdict") in ("studied","hold"),
          "WORK_STUDY_TERMINAL")
     # Some official readers observe an intermediate state. Do not infer it
     # from admission, and never combine different turns or start times.
@@ -249,11 +249,27 @@ def complete_study(h,job,evidence):
         j = q.job(row)
         packet = context(j)
         need(packet["status"]=="ready" and packet["context"]["task"]=="research"
-             and not packet["context"]["allow_edit"] and
-             request["input"].endswith("context.json SHA256 "+packet["context_sha256"]+"\n"),
-             "WORK_STUDY_CONTEXT")
+             and not packet["context"]["allow_edit"], "WORK_STUDY_CONTEXT")
+        held = end["answer"]["verdict"]=="hold"
+        if not request["input"].endswith("context.json SHA256 "+packet["context_sha256"]+"\n"):
+            # Old handoffs omitted acceptance from the prior plan only. Match
+            # the entire issued projection and allow only a stop, never findings.
+            ctx = packet["context"]
+            research = ctx["research"]
+            prior = research.get("prior_plan",{})
+            need(held and "acceptance" in prior, "WORK_STUDY_CONTEXT")
+            old = {k:prior[k] for k in ("method","reference")}
+            legacy = ctx | {"research":research | {"prior_plan":old}}
+            need(request["input"].endswith("context.json SHA256 "+sha(data(legacy))+"\n"),
+                 "WORK_STUDY_CONTEXT")
         op,payload = result(dict(run=True,job=j),packet,end["answer"])
-        need(op=="finish" and research_evidence.prepare(q,row,payload),"WORK_STUDY_INPUTS")
+        need(op=="finish","WORK_STUDY_INPUTS")
+        if held:
+            # A stop has a reason, not a declaration of completed research.
+            need(research_evidence.valid_start(q,row),"WORK_STUDY_INPUTS")
+            q.verify_snapshot()
+        else:
+            need(research_evidence.prepare(q,row,payload),"WORK_STUDY_INPUTS")
         return contract | dict(operation=op,payload=payload,study_receipt=stamp)
 
     event = dict(version="host-event.v1",project=h.project,id="result-"+job,type="terminal",

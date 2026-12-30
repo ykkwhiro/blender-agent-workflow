@@ -100,9 +100,12 @@ def context(job, brief=None):
         needed = {a["sha256"] for a in contract["assets"]}
         if not needed <= {r["sha256"] for r in refs}:
             missing.append("research_assets")
-        if contract.get("prior_plan_sha256") and (
-                not job.get("prior_plan") or sha(data(job["prior_plan"]))!=contract["prior_plan_sha256"]):
-            missing.append("prior_plan")
+        if contract.get("prior_plan_sha256"):
+            prior = job.get("prior_plan")
+            if (type(prior) is not dict or set(prior) not in ({"method","reference"},
+                    {"method","reference","acceptance"}) or not all(map(_text,prior.values()))
+                    or sha(data(prior))!=contract["prior_plan_sha256"]):
+                missing.append("prior_plan")
     if reference and not _text(reference):
         missing.append("reference")
     plan = job.get("plan") or {}
@@ -146,7 +149,7 @@ def context(job, brief=None):
         packet["research"]["asset_sha256"] = [a["sha256"] for a in contract["assets"]]
         packet["research"]["titles"] = {k:job["compare_issues"][k] for k in contract["presented"]}
         if contract.get("prior_plan_sha256"):
-            packet["research"]["prior_plan"] = {k:job["prior_plan"][k] for k in ("method","reference")}
+            packet["research"]["prior_plan"] = prior
     if method:
         packet["method"] = method
     if task=="inspection":
