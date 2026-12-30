@@ -39,6 +39,14 @@ def admit(project, options, active_rows, ready_count, role=None):
         if kind == "research" and not research_load(project, ready_count, counts["research"])["headroom"]:
             continue
         eligible.append(o)
+    # Operator order affects research slots only, after admission. Never promote
+    # a blocked ticket or displace a different role. Keep ordinary ties stable.
+    order = getattr(project, "cfg", {}).get("research_order_v1", [])
+    if order:
+        rank = {n:i for i,n in enumerate(order)}
+        studies = iter(sorted((o for o in eligible if o["role"] == "research"),
+                              key=lambda o:rank.get(o["issue"],len(rank))))
+        eligible = [next(studies) if o["role"] == "research" else o for o in eligible]
     return eligible
 
 

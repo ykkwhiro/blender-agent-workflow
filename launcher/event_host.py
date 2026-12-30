@@ -209,7 +209,7 @@ class EventHost:
                                "awaiting_explicit_start"))
         return sorted(offers, key=lambda r: r["claim_seq"])
 
-    def poll_once(self, read_result, *, never_dispatched=None):
+    def poll_once(self, read_result, *, never_dispatched=None, approve_review=None):
         """Sole writer. Pull ticket-scoped terminal receipts; absence proves nothing."""
         self._clear()
         q,tip = self.snapshot()
@@ -228,7 +228,14 @@ class EventHost:
                 need(callback["job"]==job,"HOST_TERMINAL_JOB")
                 event = dict(version="host-event.v1",project=self.project,id="result-"+job,
                              type="terminal",body=body)
-                done = self._handle(event,origin)
+                approval = None
+                if (approve_review is not None and row["role"]=="review"
+                        and callback["operation"]=="finish" and callback["payload"].get("verdict")=="pass"):
+                    # Only the trusted host can supply a separate, exact operator decision.
+                    approval = sha(data(body))
+                    if approve_review(key,approval) is not True:
+                        continue
+                done = self._handle(event,origin,approved=approval)
             elif (job in offers and row["role"]=="worker" and row.get("ticket_study")
                   and offers[job]["status"]!="policy_hold"):
                 confirmed = never_dispatched is not None and never_dispatched(offers[job]) is True
@@ -257,7 +264,7 @@ class EventHost:
         return dict(completed=completed, pending=self._offers(q) if origin else self.pending(),
                     provider_invoked=False,launch=False,run=False)
 
-    def run(self, read_result, wait, *, interval=2.0, never_dispatched=None, changes=None):
+    def run(self, read_result, wait, *, interval=2.0, never_dispatched=None, changes=None, approve_review=None):
         """Yield offers to the trusted host. Its wait returns true to stop."""
         need(type(interval) in (float,int) and 0 < interval <= 3600,"HOST_POLL_INTERVAL")
         revision = None
@@ -271,7 +278,7 @@ class EventHost:
             if backoff or current is not None and revision==current:
                 result = dict(skipped="backoff" if backoff else "unchanged",run=False,launch=False)
             else:
-                result = self.poll_once(read_result,never_dispatched=never_dispatched)
+                result = self.poll_once(read_result,never_dispatched=never_dispatched,approve_review=approve_review)
                 revision = current
             yield result
             if result.get("reconcile") or wait(max(interval,backoff)):
@@ -281,7 +288,7 @@ class EventHost:
         """Trusted host events only. Never accept free-form worker commands."""
         return self._handle(event)
 
-    def _handle(self, event, origin=None):
+    def _handle(self, event, origin=None, *, approved=None, research_clearance=None):
         need(type(event) is dict and set(event) == {"version","project","id","type","body"}
              and event["version"] == "host-event.v1" and event["project"] == self.project
              and durable.ident(event["id"]) and type(event["body"]) is dict, "HOST_EVENT")
@@ -311,17 +318,28 @@ class EventHost:
                 need(not body, "HOST_POLL")
             elif kind in ("terminal","input-fail"):
                 need("dispatch" not in body, "HOST_POLICY")
-                step = completion.complete(self.session,q,tip,body | {"dispatch":self.dispatch},fence=fence)
+                policy = self.dispatch
+                if approved is not None:
+                    need(kind=="terminal" and approved==sha(data(body)), "HOST_REVIEW_BINDING")
+                    policy = policy | {"allow_review_pass":True}
+                step = completion.complete(self.session,q,tip,body | {"dispatch":policy},fence=fence)
             elif kind == "durable-finding":
                 need(body.get("operation") == "report-finding", "HOST_FINDING")
             elif kind == "retry":
-                # Only a stopped, failed attempt may be retried here. Never reopen a review.
+                # A held study additionally needs a current operator clearance.
                 if "event" in body:
                     r = q.inspections[body["event"]]
                     need(r["state"] == "held" and body.get("sender_stopped") is True, "HOST_RETRY")
                 else:
                     r = q.rows[str(body["issue"])]
-                    need(r["state"] == "failed", "HOST_RETRY")
+                    if research_clearance is None:
+                        need(r["state"] == "failed", "HOST_RETRY")
+                    else:
+                        n = r["issue"]
+                        need(r.get("ticket_study") and r["state"]=="held" and r["role"]=="research"
+                             and r["released"] and r.get("event")=="finish" and n in q.managed
+                             and research_clearance == (q.board["heads"][n],q.info[n]["source"]),
+                             "HOST_STUDY_CLEARANCE")
                 need(r["seq"] == body["seq"], "HOST_RETRY")
             if kind not in ("terminal","input-fail"):
                 fence()
@@ -346,7 +364,16 @@ class EventHost:
             reply.update(released=True, state=result["state"], seq=result["seq"])
         elif kind != "poll":
             action = {"finding":"report-finding","durable-finding":"durable-callback","retry":"retry"}[kind]
-            result = self.session._one(action, body, expected=tip)
+            def verify_retry(fresh):
+                # Owner updates need not move the board ref. Do not consume
+                # a stale reassessment decision against a different source.
+                if kind=="retry" and "issue" in body:
+                    n=str(body["issue"])
+                    if (n not in fresh.info or fresh.info[n]["source"]!=q.info[n]["source"]
+                            or fresh.info[n]["blocked"]):
+                        self.db.execute("DELETE FROM events WHERE project=? AND id=? AND result IS NULL",key)
+                        raise ValueError("HOST_RETRY_INPUT_CHANGED")
+            result = self.session._one(action, body, expected=tip, precheck=verify_retry)
             if result.get("created_issue"):
                 reply["issue"] = result["created_issue"]
                 if not result.get("replayed"):
