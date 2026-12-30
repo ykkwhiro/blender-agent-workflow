@@ -50,7 +50,7 @@ def screen_valid(q,r):
     proof=r.get("screening")
     return (r.get("screen_actor") and r.get("screen_source")==r["source"]
             and r.get("match") in ("new","recurrence") and isinstance(proof,dict)
-            and proof.get("source")=="screen" and proof.get("actor")==r["screen_actor"])
+            and proof.get("source") in ("screen", "initial_research_v1") and proof.get("actor")==r["screen_actor"])
 
 
 def canonical_signature(q,n):

@@ -48,11 +48,12 @@ def join(event):
     return row
 
 
-def views(board):
+def views(board, excluded=()):
     """Current ticket facts and references without execution/grant fields."""
     events = board["ledger"]["events"]
     tickets, decisions, artifacts = {}, {}, {}
-    for h, event in sorted(events.items(), key=lambda item: item[1]["attempt"]["seq"]):
+    visible = ((h,e) for h,e in events.items() if e["ticket"]["issue"] not in excluded)
+    for h, event in sorted(visible, key=lambda item: item[1]["attempt"]["seq"]):
         ticket = event["ticket"]
         n = ticket["issue"]
         tickets.setdefault(n, {}).update(ticket)
@@ -283,6 +284,13 @@ def verify_inputs(q, post, prior, out, old_issues):
         return
     n = row["issue"]
     numbers = {n, *row.get("comparison_issues", [])} if row.get("role") in ("screen","research") else {n}
+    from . import research_evidence
+    if research_evidence.active(row) and not row.get("initial_comparison_v1"):
+        # Full receipts for actual inputs. The pinned title view and extra
+        # consulted sources are checked by verify_written on the new head.
+        numbers = {n, *row["research_inputs"]["required"]}
+    if row.get("duplicate_evidence_v1"):
+        numbers.add(row["duplicate_evidence_v1"]["canonical"])
     planning = row.get("planning_dependencies")
     if planning is not None:
         need(planning.get("mode") in ("linked", "strict"), "LEDGER_PLAN_MODE")
@@ -298,8 +306,9 @@ def verify_inputs(q, post, prior, out, old_issues):
             need(start_valid(post,row), "LEDGER_PLAN_DRIFT")
     from .plan_inputs import verify_written
     numbers.update(k for k in verify_written(post,out) if k in old_issues or k in post.issues)
-    numbers.update(k for k, v in post.rows.items() if v.get("match") == "duplicate"
-                   and v.get("related") == post.project.ticket(n))
+    if not row.get("ticket_study"):
+        numbers.update(k for k, v in post.rows.items() if v.get("match") == "duplicate"
+                       and v.get("related") == post.project.ticket(n))
     numbers.update(k for k in (row.get("research_guard") or {}).get("dependencies", []) if k in old_issues or k in post.issues)
     need(numbers <= old_issues.keys() and numbers <= post.issues.keys()
          and data(inputs(old_issues, post.board, q.project, numbers)) ==

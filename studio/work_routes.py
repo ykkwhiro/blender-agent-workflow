@@ -38,6 +38,18 @@ def available(q, *, exclude=None):
     reserved.update(e["thread"] for e in endpoints.values())
     reserved.update(r["endpoint"] for r in durable.records(q).values())
     free = {r["actor"] for r in durable.status(q)["endpoints"] if r["available"]}
+    # pinned() may resolve an already occupied endpoint belonging to precisely
+    # this running job. It must never appear free to admit() or another job.
+    if exclude is not None:
+        active = q.active_rows.get(exclude)
+        attempt = durable.row_for_job(q, exclude)
+        if attempt and active and active["state"]=="running":
+            actor = attempt["actor"]
+            entry = endpoints.get(actor)
+            if (entry and entry["enabled"] and entry["thread"]==attempt["endpoint"]
+                    and entry["role"]==active["role"]==attempt["role"]
+                    and active["thread"]==actor and attempt["project"]==q.project.identity):
+                free.add(actor)
     busy = set()
     for job, row in q.active_rows.items():
         if job == exclude:
@@ -81,7 +93,8 @@ def choose(q, option, policy=None):
     role = option["role"]
     excluded = {row.get(k) for k in ("worker","researcher","screen_actor","planned_by")} if role=="review" else set()
     if role=="research":
-        excluded.update((row.get("screen_actor"),row.get("planned_by")))
+        from .research_intake import source
+        excluded.update((None if source(row) else row.get("screen_actor"),row.get("planned_by")))
     if role=="worker":
         excluded.update((row.get("screen_actor"),row.get("researcher")))
     for route in q.work_routes:
@@ -106,6 +119,12 @@ def admit(q):
         else:
             q.route_waiting.append({k:option[k] for k in ("issue","role","event") if k in option})
     q.eligible = eligible
+
+
+def restrict(q, policy):
+    """Take the ranked subsequence eligible for this producer, including at CAS."""
+    q._work_policy = policy
+    q.eligible = [o for o in q.eligible if choose(q,o,policy)]
 
 
 def pinned(q, row):

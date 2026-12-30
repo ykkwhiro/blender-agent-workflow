@@ -13,11 +13,12 @@ from types import SimpleNamespace
 from . import work_routes, plan_inputs, basis, controller, screening, inspection_flow, durable, research_guard, screen_retry, direct_worker
 from .api import data, need, sha, unique
 from .intake import text
+from . import role_inputs, ticket_links
 from .issue_store import GitHub, encode, read_records
 from .project import load, DEFAULT_PATH
 from .scheduler import admit, max_effective
 from .ledger import views as ledger_views
-from . import review_reservation, promotion
+from . import review_reservation, promotion, research_evidence, research_intake
 from .capabilities import describe
 from adapters import dynamic_vertices as dynamic
 
@@ -43,6 +44,7 @@ ACTIONS = [
     "repair",
     "repair-created",
     "register-inspection",
+    "register-research-inputs",
     "report-finding",
     "reconcile-finding",
     "reconcile-promotion",
@@ -53,24 +55,17 @@ ACTIONS = [
 ]
 
 
-def discovery(i, project=DEFAULT):
+def discovery(i, project=DEFAULT, previous=None):
     title = i["title"]
     body = i["body"] or ""
-    parts = re.split(
-        r"(?m)^(?:##\s*)?(問題点?|リファレンス|参照|解決方針|方針)(?:[：:]|\s*$)", body
-    )
-    fields = {k: v.strip() for k, v in zip(parts[1::2], parts[2::2], strict=True)}
-    problem = fields.get("問題点") or fields.get("問題") or ""
-    ref = fields.get("リファレンス") or fields.get("参照") or ""
-    plan = fields.get("解決方針") or fields.get("方針") or ""
+    fields = ticket_links.sections(body)
+    notes = role_inputs.owner_notes(i, project)
+    ticket = ticket_links.ticket(fields,notes) if project.workflow else None
+    problem = fields.get("問題","")
+    ref = fields.get("参照","")
+    plan = fields.get("方針","")
     match = re.match(r"^\[([^\]]+)\]", title)
     priority = project.priorities.get(match.group(1)) if match else None
-    notes = [
-        c["body"]
-        for c in sorted(i["notes"], key=lambda c: c["id"])
-        if (c.get("user") or {}).get("login") == project.owner
-        and not c["body"].startswith(project.record_marker)
-    ]
     holds = {l["name"].casefold() for l in i["labels"]} & {
         "hold",
         "blocked",
@@ -103,9 +98,10 @@ def discovery(i, project=DEFAULT):
         "problem": problem,
         "reference": ref,
         "proposal": plan,
+        **({"ticket":ticket} if ticket is not None else {}),
         "priority": priority,
         "latest": notes[-1][:4096] if notes else "",
-        "source": sha(data([title, body, notes])),
+        "source": ticket_links.source(title,body,notes,previous) if ticket else sha(data([title, body, notes])),
         "blocked": reason,
     }
 
@@ -239,25 +235,40 @@ class Queue:
                     need(row["resources"]==self.row_recorded(row),"RESERVATION_CORRUPT")
                     need(not self.conflict(resources),"RESERVATION_OVERLAP")
                     self.reserved.update({x:n for x in resources})
-        self.info = {n: discovery(i, project) for n, i in self.issues.items()}
+        single = bool(project.cfg.get(research_intake.FLAG) and not self.legacy)
+        self.archived = {n for n,i in self.issues.items() if single and
+                         (i["state"]=="closed" or self.rows.get(n,{}).get("state") in ("duplicate","reviewed"))}
+        # Recovery and live reservations always remain visible to the operator.
+        self.archived.difference_update(r["issue"] for r in self.active_rows.values())
+        self.archived.difference_update(self.reserved.values())
+        if self.pending_promotion:
+            self.archived.discard(self.pending_promotion["issue"])
+        self.managed = {n:r for n,r in self.rows.items() if n not in self.archived}
+        self.info = ticket_links.TicketIndex(self,discovery)
+        self.sources = self.info.sources
         self.outbox_hidden,self.outbox_status=inspection_flow.publication_state(self) if project.workflow else (set(),{})
         self.options = []
         self.blocked = {}
         seen = {}
         # Already tracked items precede fresh ones when choosing the canonical issue.
-        for n in sorted(self.info, key=lambda k: (k not in self.rows, int(k))):
-            d = self.info[n]
-            r = self.rows.get(n, {})
-            state = r.get("state", "discovered")
-            reason = d["blocked"] or ("inspection_receipt_pending" if n in self.outbox_hidden else None)
+        for n in sorted(self.issues, key=lambda k: (k not in self.rows, int(k))):
             if n not in self.rows and any(
                 (c.get("user") or {}).get("login") == project.owner
                 and c["body"].startswith(project.record_marker)
                 for c in self.issues[n]["notes"]
             ):
                 raise ValueError("ORPHAN_RECORD " + n)
+            if n in self.archived:
+                continue
+            d = self.info[n]
+            r = self.rows.get(n, {})
+            state = r.get("state", "discovered")
+            reason = d["blocked"] or ("inspection_receipt_pending" if n in self.outbox_hidden else None)
             if state not in ROLE and not (project.workflow and state=="screened"):
                 reason = reason or state
+            if single and (d["blocked"]=="closed" or state in ("duplicate","reviewed")):
+                self.blocked[n]=d["blocked"] or state
+                continue
             if project.workflow and not screen_retry.cached_valid(self,n,r):
                 if (project.cfg.get("direct_worker_v1") and state in ("ready","screened","discovered","research_wait")
                         and r.get("screen_actor") and not direct_worker.canonical_valid(self,r)):
@@ -266,7 +277,7 @@ class Queue:
                     state="discovered"
                 else:reason=d["blocked"] or "screen_retry_proof_invalid"
             if project.workflow and state in ("screened","research_wait") and not screen_retry.usable(self,n,r):state="discovered"
-            if project.workflow and state=="ready" and not r.get("screen_actor"):state="discovered"
+            if project.workflow and state=="ready" and not r.get("screen_actor") and not r.get("ticket_study"):state="discovered"
             if self.board["version"] == 4 and state == "review_wait" and r["source"] != d["source"]:
                 reason = "changed_after_edit"
             elif state == "review_wait" and not direct_worker.dependencies_current(self, r):
@@ -293,22 +304,22 @@ class Queue:
             if not reason and project.component and state=="ready":
                 if self.conflict(self.row_locks(r)):
                     reason="reservation_conflict"
-            signature = screening.key(description(n, d, project))
+            signature = None if project.workflow else screening.key(description(n, d, project))
             if not project.workflow and not reason and state == "discovered" and signature in seen:
                 reason = "duplicate_of:" + seen[signature]
-            if d["blocked"] is None and state != "duplicate":
+            if not project.workflow and d["blocked"] is None and state != "duplicate":
                 seen.setdefault(signature, n)
             if reason:
                 self.blocked[n] = reason
             else:
-                planning = bool(project.cfg.get("direct_worker_v1") and state in ("screened","discovered")
+                planning = bool(not single and "ticket" not in d and project.cfg.get("direct_worker_v1") and state in ("screened","discovered")
                              and direct_worker.canonical_valid(self,r) and r["source"]==d["source"]
                              and not r.get("screen_revalidate_required")
                              and not r.get("research_required"))
                 self.options.append(
                     {
                         "issue": n,
-                        "role": ("worker" if planning else "screen" if project.workflow and state in ("screened","discovered") and (not screen_retry.usable(self,n,r) or project.cfg.get("direct_worker_v1") and (r.get("screen_revalidate_required") or not direct_worker.canonical_valid(self,r))) else "research" if state=="screened" else ROLE[state]),
+                        "role": ("research" if single and state in ("discovered","screened") else "worker" if planning else "screen" if project.workflow and state in ("screened","discovered") and (not screen_retry.usable(self,n,r) or project.cfg.get("direct_worker_v1") and (r.get("screen_revalidate_required") or not direct_worker.canonical_valid(self,r))) else "research" if state=="screened" else ROLE[state]),
                         "priority": d["priority"],
                         "title": d["title"],
                     } | ({"planning":True} if planning else {})
@@ -323,15 +334,17 @@ class Queue:
                 -int(o["issue"]) if o["issue"].isdigit() else 0,
             )
         )
-        # Reverse only the newest-first screen slots within each priority.
+        # Keep intake FIFO within a priority, including direct research intake.
         # A research or worker slot interleaved with them keeps its rank.
         screens = {}
+        initial = "research" if single else "screen"
         for option in self.options:
-            if option["role"] == "screen":
+            if option["role"] == initial:
                 screens.setdefault(option["priority"], []).append(option)
         for index, option in enumerate(self.options):
-            if option["role"] == "screen":
+            if option["role"] == initial:
                 self.options[index] = screens[option["priority"]].pop()
+        research_intake.index(self)
         self.ready_count = sum(o["role"] == "worker" and not o.get("planning") for o in self.options)
         self.eligible = admit(project, self.options, self.active_rows.values(),
                               self.ready_count, role="research" if research_only else None)
@@ -358,8 +371,10 @@ class Queue:
             {k: r[k] for k in ("problem", "area", "condition", "title")}
             | {"reference": d["reference"], "priority": d["priority"]},
         )
-        for k, v in self.info.items():
-            if k != n and k not in self.outbox_hidden and (cohort is None or k in cohort):
+        keys = self.info if cohort is None else cohort
+        for k in keys:
+            if k in self.info and k != n and k not in self.outbox_hidden:
+                v = self.info[k]
                 g["rows"][self.project.ticket(k)] = description(k, v, self.project) | {
                     "state": "resolved" if v["blocked"] == "closed" or self.project.workflow and self.rows.get(k,{}).get("state")=="reviewed" else "duplicate" if self.project.workflow and self.rows.get(k,{}).get("state")=="duplicate" else "external_hold" if self.project.workflow and v["blocked"] else "research_wait"
                 }
@@ -393,7 +408,7 @@ class Queue:
         }
         out.update(
             url=f"https://github.com/{self.project.repository}/issues/{n}",
-            input_data=self.info[n]|({"duplicate_findings":[{"issue":k,"problem":self.info[k]["problem"],"reference":self.info[k]["reference"]} for k,v in self.rows.items() if v.get("match")=="duplicate" and v.get("related")==self.project.ticket(n) and v["source"]==self.info[k]["source"]]} if self.project.workflow else {}),
+            input_data=self.info[n],
             allowed_scopes=sorted(self.project.scopes),
             branch=self.project.branch(r["job"]),
             auto_merge=False,
@@ -423,6 +438,8 @@ class Queue:
             }[r["role"]],
             model_edits_require_grant=True,
         )
+        if r["role"] in ("research","worker"):
+            role_inputs.describe(self, r, out)
         if direct_worker.planning(r):
             return direct_worker.contract(self,r,out)
         if self.project.component:
@@ -467,6 +484,17 @@ class Queue:
                 out["quality_receipt"]=r["quality_receipt"];out["quality_receipt_sha256"]=sha(data(r["quality_receipt"]))
             out["pass_fields"] = ["base", "candidate"]
             out["branch"] = r["candidate"]["branch"] if r.get("candidate") else None
+        if r["role"] == "research":
+            if research_evidence.active(r):
+                job = research_evidence.describe(self, r, out)
+                return job
+            if r["job"]=="preview" and (self.project.cfg.get(research_intake.FLAG)
+                    or n in self.sources or research_evidence.REGISTRY in self.board):
+                if self.project.cfg.get(research_intake.FLAG):
+                    out["finish_fields"].remove("comparison")
+                out["finish_fields"].append(research_evidence.FIELD)
+                return dict(out, prior_plan=r.get("prior_plan"), prior_basis=r.get("prior_basis"),
+                            research_contract={"mode": research_evidence.MODE, "preview": True})
         if r["role"] in ("research","screen"):
             _, _, comp = self.research(n,r.get("comparison_issues"))
             related = re.findall(
@@ -489,7 +517,9 @@ class Queue:
                 },
             )
             if dependency_contract:
+                from . import research_finish
                 out["research_dependency_contract"]=dependency_contract
+                out.update(research_finish.template(out,dependency_contract))
         return out
 
     def status(self, allowed_roles=None):
@@ -513,7 +543,7 @@ class Queue:
         waiting = [o for o in self.route_waiting if allowed_roles is None or o["role"] in allowed_roles]
         jobs = []
         effective=promotion.effective_basis(self)
-        quality_rows=[r for r in self.rows.values() if r.get("quality_receipt")
+        quality_rows=[r for r in self.managed.values() if r.get("quality_receipt")
                       and (r["state"]!="reviewed" or promotion.publishable(self,r)) and r.get("state") in ("assigned","running","reviewed","held")]
         evidence=max(quality_rows,key=lambda r:r["seq"]) if quality_rows else None
         promoted=[r for r in self.rows.values() if r.get("state")=="reviewed" and r.get("candidate")==self.basis]
@@ -531,7 +561,7 @@ class Queue:
         return {
             "version": 2,
             "board_version": self.board["version"],
-            **(ledger_views(self.board) if self.board["version"] == 4 else {}),
+            **(ledger_views(self.board, self.archived) if self.board["version"] == 4 else {}),
             "repo": self.project.repository,
             "project":self.project.identity,
             **({"quality_evidence":{"receipt":evidence["quality_receipt"],"receipt_sha256":sha(data(evidence["quality_receipt"])),"state":evidence["state"],"at":evidence["at"]}} if evidence else {}),
@@ -553,12 +583,13 @@ class Queue:
             "next": None if blocked or not eligible else eligible[0],
             **({"allowed_roles": sorted(allowed_roles), "normal_next": None if blocked or not self.eligible else self.eligible[0]} if allowed_roles is not None else {}),
             "queue": self.options,
+            **({"canonical_evidence": receipts} if (receipts := research_intake.by_canonical(self)) else {}),
             **({"inspection_events":list(self.inspections.values()),"outbox":self.outbox_status,
                 "stream_pending":[{"event":event,"id":k} for event,fs in self.board.get("stream_v1",{}).items()
                                   for k,f in fs.items() if f["state"]=="posting"]} if self.project.workflow else {}),
             "blocked": self.blocked,
             "records": {n: {k: r.get(k) for k in ("seq", "state", "event", "job",
-                         "role", "reason", "verdict","match","related","screen_actor")} for n, r in self.rows.items()},
+                         "role", "reason", "verdict","match","related","screen_actor")} for n, r in self.managed.items()},
         }
 
     def migrate(self, cmd, x):
@@ -627,7 +658,7 @@ class Queue:
         else:
             b["pending"] = {"issue": n, "body": body}
         self.store.authorize()
-        if event in ("claim", "start", "extend", "resume", "finish","intake","quality_ready","worker_prepared","planning_wait","worker_research","planning_hold"):
+        if event in ("duplicate_exact", "claim", "start", "extend", "resume", "finish","intake","quality_ready","worker_prepared","planning_wait","worker_research","planning_hold"):
             self.store.verify_input(n, self.issues[n], r["basis"] if self.project.component and r["role"]=="worker" else self.basis, metadata_only=r["role"] in ("research","screen"))
         if r.get("planning_basis") and r.get("state") in ("running","review_wait","reviewed"):
             need(direct_worker.proof_valid(self,r),"SCREEN_RETRY_PROOF_INVALID")
@@ -783,6 +814,10 @@ class Queue:
              or (cmd=="repair" and self.missing and self.board["version"]==3), "PROMOTION_RECONCILE_REQUIRED")
         if cmd in durable.ACTIONS:return durable.handle(self,cmd,x)
         durable.guard(self,cmd,x)
+        if self.project.cfg.get(research_intake.FLAG) and cmd in ("start","resume"):
+            need(self.active_rows.get(x.get("job"),{}).get("role") != "screen" and
+                 not research_intake.initial(self.active_rows.get(x.get("job"),{})),
+                 "SCREEN_ASSIGNMENT_RECONCILE")
         pinned_route = work_routes.check(self,cmd,x)
         allowed_roles = None
         if "allowed_roles" in x:
@@ -841,6 +876,8 @@ class Queue:
             return {"repaired": True, "seq": b["seq"], "launch": False, "run": False}
         need(not self.legacy, "MIGRATION_REQUIRED")
         need(not self.missing, "PENDING_COMMENT")
+        if cmd=="register-research-inputs":
+            return research_evidence.register(self, x)
         if cmd=="register-inspection":
             from .inspection_inputs import register
             return register(self,x)
@@ -917,6 +954,11 @@ class Queue:
                 prior_basis = old.get("basis") if old.get("plan") else old.get("prior_basis")
                 if prior_plan:
                     r.update(prior_plan=prior_plan, prior_basis=prior_basis)
+            if o["role"]=="research" and self.project.cfg.get(research_intake.FLAG):
+                r = {k:v for k,v in r.items() if k in ("prior_plan","prior_basis","retry_reason")}
+                r["ticket_study"] = True
+                if old.get("match")=="recurrence":
+                    r.update(match="recurrence",related=old["related"])
             r.update(work_route=work_routes.binding(route),
                      issue=n, job=secrets.token_hex(16), role=o["role"], state="assigned",
                      thread=None, priority=o["priority"], base=self.basis["commit"],
@@ -934,6 +976,7 @@ class Queue:
                 r.update(planning=True,scope=[],resources=[])
             elif r["role"] == "worker":
                 need(plan_inputs.current(self,r),"STALE_WORKER_INPUTS")
+                need(not research_intake.missing(self,r),"WORKER_INPUT_REQUIRED")
                 if r.get("planning_basis"):direct_worker.validate_footprint(self,r)
                 if self.project.component:
                     self.store.delta().preflight(self.basis)
@@ -956,16 +999,20 @@ class Queue:
                 r["integration_job"]=r["job"]
             if r["role"]=="review" and self.project.cfg.get("quality_v1"):
                 self.prepare_quality(r)
-            if r["role"] in ("research","screen") or direct_worker.planning(r):
+            if r.get("ticket_study") and r["role"]=="research":
+                r["research_inputs"] = research_evidence.capture(self,r,None)
+            elif r["role"] in ("research","screen") or direct_worker.planning(r):
                 if self.project.workflow:
                     # Freeze the already-confirmed comparison cohort. Later
                     # arrivals compare against this issue; existing target/
                     # state changes still invalidate the original snapshot.
-                    r["comparison_issues"]=sorted((k for k in self.info if k!=n and k not in self.outbox_hidden),key=int)
+                    r["comparison_issues"]=sorted(set(self.info)-self.outbox_hidden-{n},key=int)
                 comp=self.research(n,r.get("comparison_issues"))[2]
                 r["comparison"]=comp["snapshot"]
                 if direct_worker.planning(r):r["planning_dependencies"]=direct_worker.dependency_snapshot(self,r)
-                if r["role"]=="research":
+                if r["role"] == "research" and (n in self.sources or research_evidence.REGISTRY in self.board or research_intake.initial(r) or research_intake.source(r)):
+                    r["research_inputs"] = research_evidence.capture(self, r, comp)
+                elif r["role"]=="research":
                     guard=research_guard.capture(self,r,comp)
                     if guard:r["research_guard"]=guard
                     r["research_inputs"]=plan_inputs.claim(self,r)
@@ -994,13 +1041,19 @@ class Queue:
             )
             if self.project.workflow:
                 need(r["state"]!="duplicate", "DUPLICATE_RETRY_CANONICAL_ONLY")
-            proof=screen_retry.recover(self,n,r)
+            proof=None if self.project.cfg.get(research_intake.FLAG) else screen_retry.recover(self,n,r)
             if proof and self.project.cfg.get("direct_worker_v1"):
                 proof["screen_target_signature"] = direct_worker.screen_signature(self,n,proof)
                 if not direct_worker.canonical_valid(self,dict(proof,issue=n,source=self.info[n]["source"])):
                     proof = None
             retry={"issue":n,"job":r["job"],"state":"screened" if proof else "discovered",
                    "source":self.info[n]["source"],"reason":text(x["reason"])}
+            if self.project.cfg.get(research_intake.FLAG):
+                if r.get("match")=="recurrence":
+                    retry.update(match="recurrence",related=r["related"])
+                if r.get("plan") or r.get("prior_plan"):
+                    retry.update(prior_plan=r.get("plan") or r["prior_plan"],
+                                 prior_basis=r.get("basis") if r.get("plan") else r.get("prior_basis"))
             if quarantine:
                 from .ledger import quarantine_waiting
                 retry.update(quarantine_waiting(self, n, r, x))
@@ -1056,7 +1109,8 @@ class Queue:
             if cmd == "finish":
                 need(r["state"] == "running" and thread == r["thread"], "WRONG_THREAD")
                 # Preserve bounded research findings as a revalidation aid, never as an approved plan.
-                need(x.get("comparison") == r["comparison"], "RECHECK_DUPLICATES")
+                if not r.get("ticket_study"):
+                    need(x.get("comparison") == r["comparison"], "RECHECK_DUPLICATES")
                 r["reason"] = "Research completed on a superseded working basis; revalidation required."
                 if x.get("reference") and x.get("method"):
                     r["plan"] = {"reference": text(x["reference"]), "method": text(x["method"])}
@@ -1075,6 +1129,12 @@ class Queue:
             if r["role"]=="worker" and r.get("planning_basis") and not direct_worker.ready_valid(self,r):
                 return direct_worker.stale(self,r,"Prepared reservation dependencies changed before edit start.")
             if r["role"]=="worker" and not direct_worker.planning(r):
+                # An older producer may already have reserved an unstarted edit.
+                if not plan_inputs.accepted(self,r) or research_intake.missing(self,r):
+                    if cmd=="resume":
+                        need(x["seq"]==r["seq"],"STALE_RESUME")
+                    r["reason"]="Confirmed acceptance and materials required before editing."
+                    return self.end(r,"held","release")
                 need(plan_inputs.current(self,r),"STALE_WORKER_INPUTS")
             if direct_worker.planning(r):
                 need(self.project.cfg.get("direct_worker_v1"),"DIRECT_WORKER_DISABLED")
@@ -1082,8 +1142,14 @@ class Queue:
                 if not direct_worker.start_valid(self,r):
                     return direct_worker.stale(self,r,"Planning related dependencies changed before start.")
             if r["role"] in ("research","screen"):
-                comp=self.research(n,r.get("comparison_issues"))[2]
-                valid,_=research_guard.validate(self,r,comp) if r["role"]=="research" else (comp["snapshot"]==r["comparison"],[])
+                if r["role"] == "research" and research_evidence.active(r):
+                    valid = research_evidence.valid_start(self, r)
+                else:
+                    comp=self.research(n,r.get("comparison_issues"))[2]
+                    valid,_=research_guard.validate(self,r,comp) if r["role"]=="research" else (comp["snapshot"]==r["comparison"],[])
+                if not valid and r.get("ticket_study"):
+                    r["reason"]="Required research evidence changed before start."
+                    return self.end(r,"discovered","stale_research")
                 if not valid:
                     r["reason"] = "Comparison set or related research evidence changed before research started."
                     return self.end(r, "discovered", "stale_comparison")
@@ -1100,7 +1166,7 @@ class Queue:
                 )
             need(not r.get("quality_pending"),"QUALITY_CAPTURE_PENDING")
             need(
-                thread not in ["inspection", r.get("worker"), r.get("researcher"), r.get("screen_actor"), r.get("planned_by") if r["role"] in ("research","review") else None],
+                thread not in ["inspection", r.get("worker"), r.get("researcher"), None if r["role"] == "research" and research_intake.source(r) else r.get("screen_actor"), r.get("planned_by") if r["role"] in ("research","review") else None],
                 "INDEPENDENT_THREAD_REQUIRED",
             )
             need(all(other.get("thread") != thread for key, other in self.active_rows.items()
@@ -1162,6 +1228,8 @@ class Queue:
         need(cmd == "finish", "INVALID_ACTION")
         if r["role"] == "screen":return self.screened(r,x)
         if r["role"] == "research":
+            if research_intake.initial(r):
+                raise ValueError("LEGACY_ASSIGNMENT_RECONCILE")
             return self.prepared(r, x)
         r["result" if r["role"] == "worker" else "inspection"] = text(x["result"])
         if r["role"] == "worker":
@@ -1239,12 +1307,50 @@ class Queue:
         return self.end(r,state,"finish")
 
     def prepared(self, r, x):
-        view, item, comp = self.research(r["issue"],r.get("comparison_issues"))
-        need(x["comparison"] == r["comparison"], "RECHECK_DUPLICATES")
-        valid,changes=research_guard.validate(self,r,comp)
-        relaxed=comp["snapshot"]!=r["comparison"]
-        contract=research_guard.contract(r)
-        if not valid or (relaxed and not research_guard.attested(self,r,x)):
+        study = r.get("ticket_study")
+        if study:
+            need(research_evidence.active(r) and x.get("verdict") in ("ready","hold") and
+                 not {"decision","comparison","target"}.intersection(x), "TICKET_STUDY_RESULT")
+            item = description(r["issue"],self.info[r["issue"]],self.project)
+            item.update(priority=r["priority"],queued=1,inspector="inspection")
+        else:
+            view, item, comp = self.research(r["issue"],r.get("comparison_issues"))
+            need(x["comparison"] == r["comparison"], "RECHECK_DUPLICATES")
+        structured = research_evidence.active(r)
+        if structured:
+            need(set(x) <= {"job", "thread", "comparison", "verdict", "reason", "reference",
+                            "method", "scope", "operation_types", "vertex_request", "target", "acceptance",
+                            research_evidence.FIELD},
+                 "RESEARCH_MIXED_CONTRACT")
+            if x["verdict"] == "hold":
+                r.update(researcher=r["thread"], reason=text(x["reason"]))
+                return self.end(r, "held", "finish")
+            info = self.info[r["issue"]]
+            condition = ticket_links.acceptance(info,x)
+            if (study or "ticket" in info or "acceptance" in x) and not condition:
+                r.update(researcher=r["thread"],reason="Define the target, measurement and acceptance criterion.")
+                return self.end(r,"held","finish")
+            proof = research_evidence.prepare(self, r, x)
+            valid = declared = bool(proof)
+            relaxed = scoped = False
+            if proof:
+                r["research_validation" if study else "research_comparison_validation"] = {research_evidence.FIELD: deepcopy(x[research_evidence.FIELD])}
+        else:
+            need(research_evidence.FIELD not in x, "RESEARCH_MIXED_CONTRACT")
+            scoped=research_guard.scoped(x)
+            relaxed=scoped or comp["snapshot"]!=r["comparison"]
+            proof=None
+            if scoped:
+                # The material proof is the one carried through worker and review.
+                # Intake only strips whitespace from the two submitted plan fields.
+                proposed={k:x.get(k,"") for k in ("reference","method")}
+                proof=plan_inputs.prepare(self,dict(r,plan=proposed),x,comp=comp)
+            valid,changes=research_guard.validate(self,r,comp,proof=proof)
+            declared=bool(proof) if scoped else not relaxed or research_guard.attested(self,r,x)
+        if study and not valid:
+            r["reason"]="Required research evidence changed."
+            return self.end(r,"discovered","stale_research")
+        if not valid or not declared:
             r["reason"] = "Comparison set or related research evidence changed; revalidation required."
             return self.end(r, "discovered", "stale_comparison")
         if relaxed:
@@ -1252,13 +1358,19 @@ class Queue:
             # relaxed path against out-of-band Issue edits during validation.
             # The normal state-ref CAS still protects concurrent durable writers.
             self.verify_snapshot()
+            contract=research_guard.contract(r)
             r["research_comparison_validation"]={"original":r["comparison"],"current":comp["snapshot"],
                 "dependency_sha256":contract["sha256"],"unrelated_duplicates":changes,
                 "consulted_issues":sorted(x["research_dependency_attestation"]["consulted_issues"],key=int)}
+            if scoped:
+                r["research_comparison_validation"]["title_only_issues"]=sorted(
+                    x["research_dependency_attestation"]["title_only_issues"],key=int)
         if x["verdict"] == "hold":
             r.update(researcher=r["thread"], reason=text(x["reason"]))
             return self.end(r, "held", "finish")
-        if self.project.workflow:
+        if study:
+            r["researcher"]=r["thread"]
+        elif self.project.workflow:
             need(r.get("screen_actor") and r.get("screen_source")==r["source"] and r.get("match") in ("new","recurrence"),"SCREEN_REQUIRED")
             need(x["verdict"]=="different" and not x.get("target"),"RESEARCH_MUST_NOT_SCREEN")
             item.update(state="research_wait",comparison=r["screening"],match=r["match"],related=r["related"])
@@ -1334,7 +1446,12 @@ class Queue:
             plan={"reference": item["research_reference"], "method": item["method"]},
             scope=[dynamic.SCOPE] if r.get("dynamic") else self.project.scopes_list(x["scope"]),
         )
-        proof=plan_inputs.prepare(self,r,x)
+        if structured and condition:
+            r["plan"]["acceptance"] = condition
+        if scoped:
+            need(r["plan"]=={k:text(v) for k,v in proposed.items()},"RESEARCH_PLAN_CHANGED")
+        elif not structured:
+            proof=plan_inputs.prepare(self,r,x,comp=comp)
         if not proof:
             r["reason"]="Research inputs changed or missing. Revalidate the plan."
             return self.end(r,"discovered","stale_comparison")
@@ -1415,7 +1532,7 @@ def verify_launch_pointers(queue,post,action,payload,out,prior):
         post.model.verify_source(post.store.api,post.basis,queue.basis,metadata_only=False)
 
 
-def verified_handle(queue,action,payload,*,confirm_claim=False):
+def verified_handle(queue,action,payload,*,confirm_claim=False,readback=None):
     """Actual CLI/session only: never return a launch after stale readback.
 
     The pure connector planner uses Queue.handle directly; its authenticated
@@ -1433,7 +1550,7 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
             confirm_claim = True
     if confirm_claim:
         need(action in ("tick","claim-ready"),"COMPLETION_CLAIM_ACTION")
-        if queue.rev:durable.verify_migration_history(store,(queue.rev,queue.board,queue.issues),drained=False)
+        if queue.rev and not ledger_mode:durable.verify_migration_history(store,(queue.rev,queue.board,queue.issues),drained=False)
     queue._host_review=isinstance(store,GitHub) and queue.board["version"]==3
     out=queue.handle(action,payload)
     # A combined approval or its compensating CAS writes a different
@@ -1442,12 +1559,13 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
     if action in ("report-finding","reconcile-finding") or (action=="durable-callback" and payload.get("operation")=="report-finding"):
         # Stream writes authenticate their own two CAS edges around Issue POST.
         return out
-    lifecycle={"register-inspection","migrate-ledger","reconcile-promotion","start","finish","extend","prepare-worker","fail","release","resume","retry","durable-start",
+    lifecycle={"register-research-inputs","register-inspection","migrate-ledger","reconcile-promotion","start","finish","extend","prepare-worker","fail","release","resume","retry","durable-start",
                "durable-observe","durable-callback","migrate","rollback"}
     retry_claimed=(action in ("tick","claim-ready") and bool(out.get("launch") or out.get("quality_pending"))
                    and (queue.rows.get(out.get("issue"),{}).get("screen_retry_proof") is not None or out.get("screen_proof_bound") is True))
     input_claimed=(action=="tick" and out.get("launch") and isinstance(out.get("job"),dict)
-                   and out["job"].get("role")=="inspection" and "inputs" in out["job"])
+                   and ((out["job"].get("role")=="inspection" and "inputs" in out["job"])
+                        or "research_contract" in out["job"]))
     claimed=input_claimed or retry_claimed or (confirm_claim and action in ("tick","claim-ready") and bool(out.get("launch") or out.get("quality_pending")))
     if (not ledger_mode and action not in lifecycle and not claimed) or queue.board["seq"]==old_seq:return out
     pre_stats=getattr(store,"_proof_stats",None)
@@ -1457,6 +1575,8 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
     post_rev=None
     try:
         post=Queue(store,research_only=queue.research_only);post_rev=post.rev
+        if action=="register-research-inputs":
+            research_evidence.registered(post, payload, queue._published_rev)
         if action=="register-inspection":
             from .inspection_inputs import verify_files
             need(post.rev==queue._published_rev,"INSPECTION_INPUT_REF")
@@ -1517,6 +1637,8 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
             post.model.verify_source(post.store.api,post.basis)
             need(not post.pending_promotion and post.basis==out["basis"],"PROMOTION_RECOVERY_READBACK")
         store._post_verified=True
+        if readback is not None and not post.pending_promotion and not out.get("advanced"):
+            readback.append(post)
         return out
     except (ValueError,TypeError,KeyError,IndexError,OSError,AttributeError,RuntimeError,subprocess.TimeoutExpired) as e:
         # The CAS may already be committed. Do not retry or allow the caller to

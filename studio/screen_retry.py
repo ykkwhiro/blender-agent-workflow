@@ -65,7 +65,36 @@ def confirmed_edge(q, board, n, h, body):
             and board["heads"][n] == h and board["pending"] is None)
 
 
-def cached_valid(q,n,row):
+def decision_job(row):
+    return row.get("role") == "screen" or (row.get("role") == "research" and
+            row.get("initial_comparison_v1") is True)
+
+
+def decision_result(row):
+    if row.get("event") != "finish":
+        return False
+    if row.get("role") == "screen":
+        return row.get("state") == "screened" and (row.get("screening") or {}).get("source") == "screen"
+    from .work_routes import bound
+    return (decision_job(row) and bound(row.get("work_route"))
+            and row.get("state") in ("ready","screened","held")
+            and (row.get("screening") or {}).get("source") == "initial_research_v1"
+            and row.get("thread") == row.get("screen_actor") and "candidate_sources" in row)
+
+
+def same_decision_job(a, b):
+    return (decision_job(a) and a.get("role") == b.get("role")
+            and (a["role"] == "screen" or
+                 (a.get("work_route") == b.get("work_route") and
+                  a.get("candidate_sources") == b.get("candidate_sources") and
+                  a["comparison_material_sha256"] == b["comparison_material_sha256"] and
+                  (a.get("event") == "finish" or
+                   (a["research_inputs"]["mode"] == "declared_v1" and
+                    a["research_inputs"]["issue"] == b["issue"] and
+                    a["research_inputs"]["comparison"] == b["comparison"])))))
+
+
+def cached_valid(q,n,row,*,material=False):
     """Recheck every pinned owner receipt in the already-fetched Issue snapshot.
 
     The first-parent proof is established only at retry. Its exact receipts
@@ -92,10 +121,10 @@ def cached_valid(q,n,row):
                 found[h]=decode(body,q.project)
         need(set(found)==set(keys),"SCREEN_RETRY_CACHED_MISSING")
         finish,start,assigned=[found[k] for k in keys]
-        need(all(r.get("issue")==n and r.get("role")=="screen" and r.get("job")==p["screen_job"]
+        need(all(r.get("issue")==n and same_decision_job(r,finish) and r.get("job")==p["screen_job"]
                  and r.get("basis")==p["screen_basis"] and r.get("source")==p["original_source"]
                  for r in (finish,start,assigned))
-             and finish.get("state")=="screened" and finish.get("event")=="finish"
+             and decision_result(finish)
              and finish.get("seq")==p["screen_seq"] and finish.get("released") is True
              and canonical(q,n,finish) and start.get("state")=="running" and start.get("event")=="start"
              and assigned.get("state")=="assigned" and assigned.get("event") in ("claim","resume")
@@ -118,21 +147,36 @@ def cached_valid(q,n,row):
              SHA.fullmatch(row["screen_subject_sha256"]) and
              row["screen_subject_sha256"]==subject_hash(q.issues[n],q.project),
              "SCREEN_RETRY_CACHED_SUBJECT")
-        return True
+        return not material or matching_material(q,n,finish)
     except (ValueError,KeyError,TypeError,IndexError,AttributeError):return False
 
 
+def matching_material(q,n,row):
+    # Presentation equivalence is never a substitute for the original evidence.
+    ticket = q.info[n].get("ticket")
+    if not ticket or not ticket["links"] or "comparison_material_sha256" not in row:
+        return True
+    from . import research_intake
+    try:
+        candidates = row["candidate_sources"]
+        return (row["basis"]==q.basis and
+                all(q.info[k]["source"]==v for k,v in candidates.items()) and
+                research_intake.comparison_material(q,n,candidates)==row["comparison_material_sha256"])
+    except (ValueError, KeyError, OSError):
+        return False
+
+
 def usable(q,n,row):
-    return (cached_valid(q,n,row) and canonical(q,n,row) and isinstance(row.get("screen_actor"),str)
+    return (cached_valid(q,n,row,material=True) and canonical(q,n,row) and isinstance(row.get("screen_actor"),str)
             and bool(JOB.fullmatch(row["screen_actor"])) and row["screen_actor"]!="inspection"
-            and row.get("screen_source")==q.info[n]["source"]
+            and row.get("screen_source")==q.info[n]["source"] and matching_material(q,n,row)
             and isinstance(row.get("screening"),dict)
-            and row["screening"].get("source")=="screen"
+            and row["screening"].get("source") in ("screen", "initial_research_v1")
             and row["screening"].get("actor")==row["screen_actor"])
 
 
 def _screen_finish(q,n,row,board):
-    need(row.get("role")=="screen" and row.get("state")=="screened" and row.get("event")=="finish"
+    need(decision_result(row)
          and row.get("issue")==n and row.get("released") is True and not row.get("resources")
          and canonical(q,n,row),"SCREEN_RETRY_NOT_CANONICAL")
     actor=row.get("screen_actor");source=row.get("source")
@@ -142,7 +186,7 @@ def _screen_finish(q,n,row,board):
          and isinstance(row.get("comparison"),str) and SHA.fullmatch(row["comparison"])
          and isinstance(row.get("screening"),dict)
          and set(row["screening"])=={"reason","source","actor"}
-         and row["screening"]["source"]=="screen" and row["screening"]["actor"]==actor
+         and row["screening"]["actor"]==actor
          and isinstance(row["screening"]["reason"],str) and bool(row["screening"]["reason"].strip())
          and isinstance(row.get("job"),str) and JOB.fullmatch(row["job"])
          and row["job"] not in board["active"] and not any(a["issue"]==n for a in board["active"].values())
@@ -173,7 +217,7 @@ def recover(q,n,current):
             notes[h]=body
         # Avoid a state-history walk for genuinely unscreened tickets.
         decoded={h:decode(body,q.project) for h,body in notes.items()}
-        if not any(row.get("role")=="screen" and row.get("event")=="finish" for row in decoded.values()):
+        if not any(decision_job(row) and row.get("event")=="finish" for row in decoded.values()):
             return None
         from . import same_ref
         same_ref.current(q.project,q.rev,q.board,q.issues)
@@ -205,19 +249,19 @@ def recover(q,n,current):
             need(row.get("issue")==n and type(row.get("seq")) is int and row["seq"]<=seq,"SCREEN_RETRY_HISTORY_RECORD")
             need(row.get("state")!="duplicate" and row.get("match")!="duplicate","SCREEN_RETRY_DUPLICATE")
             if stage=="find":
-                if row.get("role")=="screen" and row.get("event")=="finish":
+                if decision_job(row) and row.get("event")=="finish":
                     # A latest duplicate/uncertain screen is not a canonical
                     # proof and may not be bypassed by an earlier new result.
-                    need(row.get("state")=="screened" and canonical(q,n,row),"SCREEN_RETRY_NOT_CANONICAL")
+                    need(decision_result(row) and canonical(q,n,row),"SCREEN_RETRY_NOT_CANONICAL")
                     if row["seq"]==seq:
                         _screen_finish(q,n,row,board)
                         need(confirmed_edge(q,board,n,h,notes[h]),"SCREEN_RETRY_FINISH_EDGE")
                         finish=row;finish_ref=rev;finish_hash=h;stage="running"
-                elif row.get("role")=="screen":
+                elif decision_job(row):
                     # An intervening new/failed screen supersedes the old proof.
                     return None
             elif stage=="running":
-                need(row.get("role")=="screen" and row.get("event")=="start" and row.get("state")=="running"
+                need(same_decision_job(row,finish) and row.get("event")=="start" and row.get("state")=="running"
                      and row.get("thread")==finish["screen_actor"]
                      and all(row.get(k)==finish.get(k) for k in ("issue","job","source","basis","base","comparison","comparison_issues"))
                      and board["basis"]==row["basis"] and board["active"].get(row["job"])=={"issue":n,"job":row["job"]},
@@ -228,7 +272,7 @@ def recover(q,n,current):
                     need(confirmed_edge(q,board,n,h,notes[h]),"SCREEN_RETRY_START_EDGE")
                     running_ref=rev;running_hash=h;stage="assigned"
             else:
-                need(row.get("role")=="screen" and row.get("event") in ("claim","resume")
+                need(same_decision_job(row,finish) and row.get("event") in ("claim","resume")
                      and row.get("state")=="assigned" and row.get("thread") is None
                      and board["basis"]==row["basis"] and board["active"].get(row["job"])=={"issue":n,"job":row["job"]}
                      and running==dict(row,state="running",thread=running["thread"],event="start",
@@ -238,6 +282,7 @@ def recover(q,n,current):
                     expected=parent;seq-=1
                     continue
                 need(confirmed_edge(q,board,n,h,notes[h]),"SCREEN_RETRY_ASSIGN_EDGE")
+                need(matching_material(q,n,finish),"SCREEN_RETRY_MATERIAL_CHANGED")
                 source=q.info[n]["source"]
                 original_subject=finish.get("screen_subject_sha256")
                 latest_subject=subject_hash(q.issues[n],q.project)

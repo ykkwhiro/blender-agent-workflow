@@ -64,7 +64,7 @@ class ProducerSession:
              known.key[:2]==refkey))),"DURABLE_HISTORY_ANCHOR_REF_MISSING")
         self._check_seen(queue,refkey)
         return project,store,queue,refkey
-    def _one(self,action,payload,*,expected=None,confirm_claim=False,precheck=None):
+    def _one(self,action,payload,*,expected=None,confirm_claim=False,precheck=None,readback=None):
         readonly=action in ("queue","check","durable-status")
         need(readonly or self.live or action in ("repair-created","migrate-ledger"),"USE_QUEUE_FOR_READ_ONLY")
         project,store,queue,refkey=self._open(readonly)
@@ -75,7 +75,7 @@ class ProducerSession:
         # Record the verified read even if the subsequent action is readonly;
         # do not promote a proof anchor without a confirmed CAS/readback.
         original_tip=(queue.rev,queue.board["seq"],sha(data(queue.board))) if queue.rev else None
-        try:out=verified_handle(queue,action,payload,confirm_claim=confirm_claim)
+        try:out=verified_handle(queue,action,payload,confirm_claim=confirm_claim,readback=readback)
         except BaseException:
             # An acknowledged commit is a known tip even when final receipt
             # verification failed; refusing later rollback does not authorize it.

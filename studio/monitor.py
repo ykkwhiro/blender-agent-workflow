@@ -212,7 +212,7 @@ def record_history(project, queue, now):
     bad = []
     hidden = unpublished(queue)
     for n, issue in queue.issues.items():
-        head = queue.rows.get(n)
+        head = queue.managed.get(n)
         if not head:
             continue
         by_seq = {}
@@ -309,7 +309,7 @@ def notify(findings, prev, now, limits, uncertain):
     return new, events
 
 
-def assess(project, payload, *, now=None):
+def assess(project, payload, *, now=None, local_host=False):
     if now is None:
         now = datetime.now(UTC)
     if isinstance(now, str):
@@ -357,7 +357,7 @@ def assess(project, payload, *, now=None):
             raise ValueError("SNAPSHOT_CLOCK")
         if seconds(now, captured) > limits["snapshot_fresh_s"]:
             raise ValueError("SNAPSHOT_STALE")
-        queue = Queue(Snapshot(project, snapshot))
+        queue = Queue(Snapshot(project, snapshot), local_host=local_host)
         stats.update(snapshot_status="verified", seq=queue.board["seq"], ref=queue.rev,
                      captured_at=fmt(captured), basis=effective_basis(queue))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
@@ -401,7 +401,7 @@ def assess(project, payload, *, now=None):
         counts = lambda state: {r: sum(v["role"] == r and v["state"] == state for v in active.values())
                                 for r in project.roles}
         eligible = collections.Counter(o["role"] for o in queue.eligible if status["status"] == "available")
-        states = collections.Counter(r["state"] for r in queue.rows.values())
+        states = collections.Counter(r["state"] for r in queue.managed.values())
         blocked = collections.Counter(v.split(":", 1)[0] for v in queue.blocked.values())
         stats.update(queue_status=status["status"], durable_assigned=counts("assigned"),
                      durable_running=counts("running"), eligible={r: eligible[r] for r in project.roles},
@@ -600,7 +600,7 @@ def assess(project, payload, *, now=None):
                      "scope": r.get("scope"), "seconds": lock_age,
                      "duration_lower_bound": start is None},
                     "Inspect worker and review progress plus dependency constraints; reservation remains protected.")
-        for r in queue.rows.values():
+        for r in queue.managed.values():
             if r.get("state") != "review_wait":
                 continue
             n = r["issue"]

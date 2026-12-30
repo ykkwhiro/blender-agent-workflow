@@ -43,4 +43,6 @@ def admit(project, options, active_rows, ready_count, role=None):
 
 
 def max_effective(project):
+    if getattr(project,"cfg",{}).get("research_intake_v1"):
+        return min(project.total_limit, sum(v for k,v in project.capacity.items() if k != "screen"))
     return min(project.total_limit, sum(project.capacity.values()) if project.component else sum(project.capacity[k] for k in project.roles if k not in MODEL_LANE) + 1)

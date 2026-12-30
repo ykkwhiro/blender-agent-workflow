@@ -58,6 +58,8 @@ class Project:
         from .durable import endpoints,origins
         endpoints(self);origins(self)
         need(type(cfg.get("direct_worker_v1",False)) is bool and (not cfg.get("direct_worker_v1") or self.workflow),"DIRECT_WORKER_CONFIG")
+        need(type(cfg.get("research_intake_v1", False)) is bool and
+             (not cfg.get("research_intake_v1") or self.workflow and self.component), "RESEARCH_INTAKE_CONFIG")
         if cfg.get("direct_worker_v1"):
             need(not any(e["role"]=="worker" and e["enabled"] for e in endpoints(self).values()),"DIRECT_WORKER_DURABLE_CONTINUATION_NOT_CONNECTED")
         m = cfg["model"]
@@ -125,7 +127,7 @@ class Project:
         # Capacity tuning does not rewrite history; incompatible project/lock/model policies do.
         # Absolute local directory can differ on a metadata-only research runner.
         policy = {k: v for k, v in self.cfg.items() if k not in
-                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "work_routes_v1", "local_host_actors_v1", "durable_endpoints_v1", "migration_origins_v1", "direct_worker_v1"}}
+                  {"research_intake_v1", "capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "work_routes_v1", "local_host_actors_v1", "durable_endpoints_v1", "migration_origins_v1", "direct_worker_v1"}}
         policy["model"] = {k: v for k, v in self.model.items() if k != "root"}
         return sha(data(policy))
 

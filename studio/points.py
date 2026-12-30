@@ -6,10 +6,13 @@ from .api import jsonfile, need, digest
 
 
 def measure(path):
-    path = Path(path)
+    return measure_manifest(Path(path), jsonfile(path))
+
+
+def measure_manifest(path, manifest, *, image_sizes=None):
+    """Evaluate a manifest already read by the controller."""
     groups = {"fit": [], "check": []}
     seen = set()
-    manifest=jsonfile(path)
     n=manifest.get("point_count")
     need(type(n) is int and 1<=n<=1000000,"POINT_COUNT")
     for f in manifest["frames"]:
@@ -31,6 +34,8 @@ def measure(path):
         need(np.isfinite(obs).all(), "NONFINITE")
         mask = np.array([r["visible"]=="1" for r in rows])
         need(mask.any(), "EMPTY_FRAME")
+        if image_sizes is not None:
+            need((obs[mask] >= 0).all() and (obs[mask] < image_sizes[f["frame"]]).all(), "POINT_OUTSIDE_IMAGE")
         groups[group].append((f["frame"], camera, obs, mask))
     need(len(groups["fit"])>=2 and groups["check"], "NEED_FIT_AND_CHECK")
     xyz = []

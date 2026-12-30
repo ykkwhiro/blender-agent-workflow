@@ -23,6 +23,18 @@ ISSUE_TERMS=r"(?:issues?|pulls?|tickets?|tasks?|bugs?|work[-_ ]?items?|trackers?
 # Unknown bare key-like IDs are ambiguous. This deliberately favors strict
 # comparison over guessing that another prefix is unrelated.
 KEY_LIKE=re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_]{0,63}[-_:][A-Za-z0-9_]*[0-9][A-Za-z0-9_]*(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
+# Common production labels that also match the generic unknown-key grammar.
+# Explicit Issue syntax and the configured project prefix take precedence.
+# Keep the vocabulary narrow. In particular, arbitrary PREFIX-123 is not
+# evidence of a file, frame or coordinate.
+PRODUCTION_LABEL=re.compile(
+    r"(?:(?P<axis>[xyzXYZ])[0-9]+-(?P=axis)?[0-9]+(?:px|mm|cm|m|deg)?"
+    r"|[xyzXYZ]:[0-9]+(?:px|mm|cm|m|deg)?"
+    r"|[fF][0-9]+-[fF]?[0-9]+"
+    r"|(?:IMG|FRAME|IMAGE|RENDER|VIEW)_[0-9]+"
+    r"|(?:[fF]rames?|[iI]mg|[iI]mage|[sS]heet|[vV]iew|[rR]ender)[-_:][0-9]+"
+    r"|[rR]ef[-_](?:sheet|image|img|view|frame)_?[0-9]+)"
+)
 # URL slugs such as paper-2024 and reference-v2 are ordinary asset paths.
 # Treat only an exact uppercase ticket-like segment (or explicit Issue path/
 # query context) as ambiguous in an otherwise external document URL.
@@ -279,7 +291,8 @@ def _extract_text(project,value):
     for field in re.finditer(r"""["']([A-Za-z0-9_.-]+)["']\s*:""",rest):
         if ref_field(field.group(1)) not in (None,"description"):
             raise AmbiguousIssueReference("AMBIGUOUS_EMBEDDED_STRUCTURED_ISSUE_REFERENCE")
-    if (ISSUE_LIKE.search(rest) or ISSUE_PATH.search(rest) or KEY_LIKE.search(rest)
+    if (ISSUE_LIKE.search(rest) or ISSUE_PATH.search(rest)
+        or any(not PRODUCTION_LABEL.fullmatch(m.group()) for m in KEY_LIKE.finditer(rest))
         or re.search(r"\b(?:ticket|issue|Ticket|Issue)\s+[A-Z][A-Z0-9_]*-[A-Z0-9_]+",rest)
         or re.search(r"(?:チケット|課題|イシュー)\s+[^\W\d_]+[-_:][0-9]+",rest)):
         raise AmbiguousIssueReference("UNPARSED_ISSUE_REFERENCE")

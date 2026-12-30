@@ -85,20 +85,50 @@ def execute(session,action,x):
         need(set(x)=={"project","job"},"COMPLETION_CONTRACT_FIELDS")
         q,_=session.snapshot();need(x["project"]==q.project.identity,"COMPLETION_PROJECT")
         return {"native_contract":native_contract(q,x["job"]),"launch":False,"run":False}
+    q,tip=session.snapshot()
+    return complete(session,q,tip,x)
+
+
+def complete(session,q,tip,x,*,fence=None):
+    """One authenticated callback and refill. A journalled host only reserves."""
     need(session.live and not session.research_only,"COMPLETION_REQUIRES_LIVE_PRODUCER")
     kind=x.get("kind");need(kind in ("durable","native") and set(x)==({"kind","dispatch","observation","callback"} if kind=="durable" else {"kind","dispatch","terminal"}),"COMPLETION_FIELDS")
-    q,tip=session.snapshot();project=q.project;p=policy(x["dispatch"],q)
+    p=policy(x["dispatch"],q)
     # Reject stale/duplicate attempts before any write. The old completed
     # callback is not replayed and its next start is never returned again.
     if kind=="durable":
         o=x["observation"];c=x["callback"];durable_validate(q,o,c,p)
     else:
         t=x["terminal"];native_validate(q,t,p)
+    if fence is not None:
+        fence()
+    return _chain(session,q,tip,p,kind,x,reserve_only=fence is not None)
+
+
+def reserve_next(session, dispatch, expected):
+    """Sole host only. Reuse normal dispatch, stop before any provider intent."""
+    need(session.live and not session.research_only,"COMPLETION_REQUIRES_LIVE_PRODUCER")
+    q,tip=session.snapshot()
+    # Before the first CAS, initial inspection times are generated per read.
+    # Permit only the same empty origin, never an existing or changed tip.
+    if q.rev is None:
+        need(expected==(q.project.identity,None,0,expected[3],tip[4]) and tip[2]==0,
+             "COMPLETION_SNAPSHOT_CHANGED")
+    else:
+        need(tip==expected,"COMPLETION_SNAPSHOT_CHANGED")
+    return _chain(session,q,tip,policy(dispatch,q),None,{})
+
+
+def _chain(session,q,tip,p,kind,x,*,reserve_only=False):
+    project=q.project
+    o,c,t=x.get("observation"),x.get("callback"),x.get("terminal")
     out={"project":project.identity,"completion_confirmed":False,"launch":False,"run":False,"steps":[]}
     phase="observation" if kind=="durable" else "callback"
+    readback=[]
     def step(action,payload,**kw):
         nonlocal tip
-        r=session._one(action,payload,expected=tip,**kw)
+        readback.clear()
+        r=session._one(action,payload,expected=tip,readback=readback,**kw)
         tip=session.last_tip(project)
         out["steps"].append({"action":action,"result":safe_result(r)})
         return r
@@ -109,20 +139,36 @@ def execute(session,action,x):
             step("durable-observe",o)
             phase="callback"
             done=step("durable-callback",c,precheck=lambda q:durable_validate(q,o,c,p))
-        else:
+        elif kind=="native":
             done=step(t["operation"],t["payload"]|{"job":t["job"],"thread":t["thread"]},
-                      precheck=lambda q:native_validate(q,t,p))
-        need(done.get("poll") is True and done.get("run") is False and done.get("launch") is False,"COMPLETION_CALLBACK_NOT_TERMINAL")
-        out.update(completion_confirmed=True,completion=safe_result(done))
+                      # The authenticated bytes have been checked once. Rebind
+                      # the running job on the fresh, identical pre-CAS tip.
+                      precheck=lambda q:need(native_contract(q,t["job"])==
+                          {k:t[k] for k in NATIVE_FIELDS},"COMPLETION_NATIVE_STALE"))
+        if kind is not None:
+            need(done.get("poll") is True and done.get("run") is False and done.get("launch") is False,"COMPLETION_CALLBACK_NOT_TERMINAL")
+            out.update(completion_confirmed=True,completion=safe_result(done))
         phase="dispatch"
-        for _ in range(p["max_steps"]):
-            q,tip=session.snapshot(expected=tip)
+        for index in range(p["max_steps"]):
+            if kind is not None or index:
+                # Reuse only the checked post-image to plan. The actual tick
+                # still reads fresh state, policy, dependencies and receipts.
+                if readback and readback[0].rev==tip[1]:
+                    q=readback.pop()
+                else:
+                    q,tip=session.snapshot(expected=tip)
+            if kind is None and q.rev is None:
+                tip=None
+            head=q.eligible[0] if q.eligible else None
+            work_routes.restrict(q,p)
             status=q.status();next_=status["next"]
             if status["status"] in ("needs_repair","migration_required"):
                 return stop("queue_requires_reconciliation",reconcile=True)
             route=work_routes.choose(q,next_,p) if next_ else None
             endpoint=route if route and route["mode"]=="durable" else None
             pending=q.outbox_status.get("publishing") and (q.outbox_status.get("posting") or not q.eligible or not q.board.get("outbox_prefer_claim"))
+            if not pending and not next_ and head:
+                return stop("next_role_has_no_authorized_endpoint",next_role=head["role"])
             if not pending and not next_ and status.get("waiting_for_work_route"):
                 return stop("waiting_for_work_route",waiting_for_work_route=status["waiting_for_work_route"])
             if not pending and not next_:return stop("no_eligible_work")
@@ -132,7 +178,11 @@ def execute(session,action,x):
                 # Issue comments/titles can change without a state-ref CAS.
                 # Re-evaluate exact scheduler and publication input before
                 # making any new reservation. An unexpected role is not claimed.
-                current._work_policy=p
+                if kind is None and q.rev is None:
+                    need(current.rev is None and current.board["seq"]==0
+                         and current.project.identity==project.identity
+                         and data(current.project.cfg)==data(project.cfg),"COMPLETION_SNAPSHOT_CHANGED")
+                work_routes.restrict(current,p)
                 if not pending:
                     need(work_routes.choose(current,next_,p)==route, "COMPLETION_ROUTE_CHANGED")
                 same = data(current.issues) == data(q.issues)
@@ -165,6 +215,7 @@ def execute(session,action,x):
             claim["work_assignment"]=route
             out["claim"]=claim
             if row.get("quality_pending"):return stop("quality_capture_required",quality_render=True)
+            if kind is None or reserve_only:return stop("awaiting_explicit_start")
             if not endpoint:
                 # Native is not a one-shot provider delivery protocol. Never
                 # create a running native row or return a launch on its behalf.

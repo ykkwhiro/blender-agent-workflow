@@ -1,14 +1,15 @@
 """Conservative, authenticated post-screen research comparison guard.
 
 Screening and legacy research still require the complete comparison hash.
-Only a proven, unrelated, source-identical screen-to-duplicate transition
-may change that hash for scoped research. No model, reservation or screen rules.
+Only a proven, unrelated screen-to-duplicate transition may change that
+hash for scoped research. Title-only disclosure never drops actual links. No model, reservation or screen rules.
 """
 import re
 from .api import data, sha
 from .issue_refs import extract, AmbiguousIssueReference
 
 VERSION=3
+COMPACT_VERSION=4
 MAX_ENTRIES=192
 MAX_BYTES=32000
 SEMANTIC=("match","related","screen_source","screening","plan","scope",
@@ -105,30 +106,65 @@ def planning_links(q,r,*,known=None):
                    (r.get("screening") or {}).get("reason",""),known=known)
 
 
+def display(q,shown):
+    # This is exactly the ordered title view, plus eligibility. Do not
+    # infer that an actor read the underlying evidence from seeing a title.
+    return sha(data([[k,q.info[k]["title"],q.info[k]["blocked"]] for k in shown]))
+
+
+def documents(q,cohort):
+    return sha(data([[k,*issue_inputs(q,k)[:2]] for k in cohort]))
+
+
+def cohort_state(rows,cohort):
+    return sha(data([[k,rows[k]["blocked"],rows[k]["state"]] for k in cohort]))
+
+
 def capture(q,r,comp):
     if not q.project.workflow or r["role"]!="research" or not r.get("screen_actor") or r.get("match") not in ("new","recurrence"):
         return None
     n=r["issue"];cohort=r.get("comparison_issues")
-    if not isinstance(cohort,list) or len(cohort)>MAX_ENTRIES:return None
+    if not isinstance(cohort,list):return None
     try:
         rows,edges=snapshot(q,n,cohort,comp)
         shown=presented(q,n,comp)
-        roots={n,*shown}
-        roots.update(planning_links(q,r,known=visible(q)))
+        required={n,*planning_links(q,r,known=visible(q))}
     except (KeyError,TypeError,ValueError,AttributeError):return None
     target=number(q.project,r.get("related"))
-    if target:roots.add(target)
+    if target:required.add(target)
+    roots=required|set(shown)
     deps=closure(roots,edges)
-    # Store all fixed candidates for proof of unchanged sources, and all
-    # dependencies including absent referenced IDs. No Issue prose stored.
+    # Store individual receipts only for visible, resolved dependencies.
     ids=set(cohort)|deps|{n}
-    if len(ids)>MAX_ENTRIES:return None
-    values={k:rows.get(k) for k in sorted(ids,key=int)}
-    body={"version":VERSION,"comparison":r["comparison"],"cohort":cohort,
-          "presented":shown,"roots":sorted(roots,key=int),
-          "dependencies":sorted(deps,key=int),"entries":values}
-    if len(data(body))>MAX_BYTES:return None
-    return body
+    if len(deps)>MAX_ENTRIES or not deps<=rows.keys():return None
+    common=dict(comparison=r["comparison"],presented=shown,roots=sorted(roots,key=int),
+                dependencies=sorted(deps,key=int))
+    # Keep the historical V3 contract available. A new actor may explicitly
+    # distinguish ranked titles from evidence, never the reverse. Freeze the
+    # minimum dependency set, independent of the actor's later declaration.
+    required=closure(required,edges)
+    materials=dict(required=sorted(required,key=int),display=display(q,shown),
+                   documents=documents(q,cohort))
+    if len(ids)<=MAX_ENTRIES:
+        body=dict(common,version=VERSION,cohort=cohort,
+                  entries={k:rows.get(k) for k in sorted(ids,key=int)})
+        if len(data(body))<=MAX_BYTES:
+            counts={k:len(issue_inputs(q,k)[2]) for k in cohort
+                    if q.rows.get(k,{}).get("screen_source")==q.info[k]["source"]}
+            extended=dict(body,materials=dict(materials,counts=counts))
+            return extended if len(data(extended))<=MAX_BYTES else body
+
+    # Large cohorts: retain detail only for the complete set of permitted
+    # evidence. Pin the rest collectively. No individual historical source
+    # proof exists for relaxing a duplicate transition in this format.
+    compact=dict(common,version=COMPACT_VERSION,materials=materials,
+                 cohort_sha256=sha(data(cohort)),states=cohort_state(rows,cohort),
+                 sources=sha(data([rows[k]["source"] for k in cohort])),
+                 entries={k:rows[k] for k in common["dependencies"]})
+    # Leave room under the 60k record limit for the execution graph (18k),
+    # job metadata and the transition to running.
+    size=len(data(compact))
+    return compact if size<=MAX_BYTES and size+len(data(r))<=36000 else None
 
 
 def verified_unrelated_duplicate(q,k,old,new,deps):
@@ -144,37 +180,68 @@ def verified_unrelated_duplicate(q,k,old,new,deps):
             and not q.info[target]["blocked"])
 
 
-def validate(q,r,comp):
+def canonical_source(q,g,target,canonical,scoped):
+    if canonical.get("screen_source")==q.info[target]["source"]:return True
+    # An unrelated, already screened canonical may have received additional
+    # owner notes. Prove its exact original source is still present as a
+    # prefix. No permission to reuse that ticket's own screen is conferred.
+    if not scoped:return False
+    count=g["materials"]["counts"].get(target)
+    title,body,notes=issue_inputs(q,target)
+    return (count is not None and count<len(notes)
+            and sha(data([title,body,notes[:count]]))==g["entries"][target]["source"]
+            ==canonical.get("screen_source"))
+
+
+def validate(q,r,comp,*,proof=None):
     """Return (valid, unchanged-or-proven unrelated transitions)."""
     g=r.get("research_guard")
     if not g or g.get("version") in (1,2):return comp["snapshot"]==r["comparison"],[]
     try:
-        if (g["version"]!=VERSION or g["comparison"]!=r["comparison"]
-            or g["cohort"]!=r["comparison_issues"] or len(data(g))>MAX_BYTES
+        compact=g["version"]==COMPACT_VERSION
+        cohort=r["comparison_issues"]
+        if (g["version"] not in (VERSION,COMPACT_VERSION) or g["comparison"]!=r["comparison"]
+            or len(data(g))>MAX_BYTES
             or len(g["entries"])>MAX_ENTRIES or r["role"]!="research"
             or not q.project.workflow):return False,[]
-        n=r["issue"];rows,edges=snapshot(q,n,g["cohort"],comp)
+        n=r["issue"];rows,edges=snapshot(q,n,cohort,comp)
         deps=set(g["dependencies"])
-        if (set(g["entries"])!=set(g["cohort"])|deps|{n}
+        if compact:
+            if (sha(data(cohort))!=g["cohort_sha256"] or comp["snapshot"]!=g["comparison"]
+                or cohort_state(rows,cohort)!=g["states"]
+                or (proof is None and sha(data([rows[k]["source"] for k in cohort]))!=g["sources"])):
+                return False,[]
+        elif g["cohort"]!=cohort:return False,[]
+        if (set(g["entries"])!=(deps if compact else set(cohort)|deps|{n})
             or n not in g["roots"] or not set(g["presented"])<=set(g["roots"])
-            or len(deps)!=len(g["dependencies"]) or len(set(g["cohort"]))!=len(g["cohort"])):
+            or len(deps)!=len(g["dependencies"]) or len(set(cohort))!=len(cohort)):
             return False,[]
-        if closure(g["roots"],edges)!=deps or presented(q,n,comp)!=g["presented"]:
-            return False,[]
+        if presented(q,n,comp)!=g["presented"]:return False,[]
+        if proof is None:
+            if closure(g["roots"],edges)!=deps:return False,[]
+        else:
+            # plan_inputs.prepare has already compared both claim and current
+            # transitive closures using the explicitly registered materials.
+            deps=set(proof["ids"])
+            m=g["materials"]
+            if (not set(m["required"])<=deps<=set(g["entries"]) or proof["display"]!=m["display"]
+                    or documents(q,cohort)!=m["documents"]):return False,[]
         changes=[]
         for k,old in g["entries"].items():
             new=rows.get(k)
             if old is None or new is None:
                 if old!=new:return False,[]
                 continue
-            if old["source"]!=new["source"] or old["blocked"]!=new["blocked"]:return False,[]
+            if old["blocked"]!=new["blocked"]:return False,[]
+            if proof is None and old["source"]!=new["source"]:return False,[]
             if k in deps and old!=new:return False,[]
             if old["state"]!=new["state"]:
-                if not verified_unrelated_duplicate(q,k,old,new,deps):return False,[]
+                if compact:return False,[]
+                if old["source"]!=new["source"] or not verified_unrelated_duplicate(q,k,old,new,deps):return False,[]
                 target=new["target"]
                 canonical=q.rows.get(target,{})
                 if (not g["entries"].get(target) or not canonical.get("screen_actor")
-                    or canonical.get("screen_source")!=q.info[target]["source"]
+                    or not canonical_source(q,g,target,canonical,proof is not None)
                     or canonical.get("match") not in ("new","recurrence")):return False,[]
                 changes.append(k)
         if comp["snapshot"]!=r["comparison"] and not changes:return False,[]
@@ -184,19 +251,37 @@ def validate(q,r,comp):
 
 def contract(r):
     g=r.get("research_guard")
-    if not g or g.get("version")!=VERSION:return None
-    return {"sha256":sha(data(g)),"comparison":g["comparison"],
+    if not g or g.get("version") not in (VERSION,COMPACT_VERSION):return None
+    result={"sha256":sha(data(g)),"comparison":g["comparison"],
             "dependencies":g["dependencies"],"presented":g["presented"],
             "required_on_relaxed_finish":"research_dependency_attestation",
             "attestation_schema":{"sha256":sha(data(g)),"consulted_issues":"List of unique numeric Issue strings including subject and presented; subset of dependencies","complete":True},
             "attestation":"Declare all Issues actually consulted, including those read independently outside the supplied job input. The list must include subject and presented inputs, and be a subset of allowed dependencies. If any other Issue, unknown/foreign ticket or ambiguous reference was consulted, omit the attestation: exact full comparison is required."}
+    inputs=r.get("research_inputs") or {}
+    if "materials" in g and ("entries" in inputs or "subset" in inputs):
+        result["materials"]={
+            "required":g["materials"]["required"],
+            "schema":{"sha256":result["sha256"],"consulted_issues":"Actual evidence IDs including subject",
+                      "title_only_issues":"Presented IDs viewed only as titles","complete":True},
+            "instructions":"Use this alternative research_dependency_attestation when evidence is known. "
+                "Partition all presented IDs between the two lists. Include required inputs that you read "
+                "and all citations as evidence. Never mark required or consulted material as title only. "
+                "Use an empty title_only_issues list if all presented inputs were consulted."}
+    return result
+
+
+def scoped(x):
+    a=x.get("research_dependency_attestation")
+    return isinstance(a,dict) and "title_only_issues" in a
 
 
 def attested(q,r,x):
     """Opt-in with explicit, complete actor declaration and textual checks."""
     c=contract(r)
     a=x.get("research_dependency_attestation")
-    if (not c or not isinstance(a,dict) or set(a)!={"sha256","consulted_issues","complete"}
+    keys={"sha256","consulted_issues","complete"}
+    if scoped(x):keys.add("title_only_issues")
+    if (not c or not isinstance(a,dict) or set(a)!=keys
         or a["sha256"]!=c["sha256"] or a["complete"] is not True):
         return False
     try:
@@ -204,6 +289,14 @@ def attested(q,r,x):
         if (not isinstance(ids,list) or not all(isinstance(v,str) and re.fullmatch(r"[1-9][0-9]*",v) for v in ids)
             or len(ids)!=len(set(ids))):return False
         consulted=set(ids);mandatory={r["issue"],*c["presented"]}
+        if scoped(x):
+            titles=a["title_only_issues"]
+            if (type(titles) is not list or not all(type(i) is str for i in titles)
+                    or len(set(titles))!=len(titles) or not set(titles)<=set(c["presented"])
+                    or set(titles)&(consulted|set(c["materials"]["required"]))):return False
+            mandatory-=set(titles)
+            extra=x.get("consulted_issues",[])
+            if type(extra) is not list or not set(extra)<=consulted:return False
         if not mandatory<=consulted<=set(c["dependencies"]) or not consulted<=visible(q):return False
         values=[x.get(name,"") for name in ("reference","method","reason")]
         if not all(isinstance(value,str) for value in values):return False

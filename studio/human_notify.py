@@ -177,7 +177,7 @@ def proposal(k, episode, kind, item, now):
     return payload | {"proposal_id":sha(data(identity)), "proposed_at":fmt(now)}
 
 
-def evaluate(project,payload,previous=None,*,now=None,trusted_signals=None):
+def evaluate(project,payload,previous=None,*,now=None,trusted_signals=None,local_host=False):
     now=now or datetime.now(UTC)
     if isinstance(now,str):now=parse_time(now)
     limits=thresholds(payload.get("thresholds",{}))
@@ -185,7 +185,7 @@ def evaluate(project,payload,previous=None,*,now=None,trusted_signals=None):
     inp=payload.get("monitor_input")
     need(isinstance(inp,dict),"MONITOR_INPUT_REQUIRED")
     need("previous" not in inp,"MONITOR_STATE_MANAGED_BY_SIDECAR")
-    monitor=assess(project, inp|{"previous":old.get("monitor")},now=now)
+    monitor=assess(project, inp|{"previous":old.get("monitor")},now=now,local_host=local_host)
     m=monitor["metrics"]
     snapshot_verified=m.get("snapshot_status")=="verified"
     queue=None
@@ -193,7 +193,7 @@ def evaluate(project,payload,previous=None,*,now=None,trusted_signals=None):
         need(m["seq"]>=old["seq"],"STALE_STATE_SEQUENCE")
         if m["seq"]==old["seq"] and old.get("ref") is not None:
             need(m["ref"]==old["ref"],"STATE_REF_CONFLICT")
-        queue=Queue(Snapshot(project,inp["snapshot"]))
+        queue=Queue(Snapshot(project,inp["snapshot"]),local_host=local_host)
     ref=m.get("ref"); seq=m.get("seq")
     source=old["incidents"]
     # Only confirmed, actionable diagnoses; a long running stage on its own,
