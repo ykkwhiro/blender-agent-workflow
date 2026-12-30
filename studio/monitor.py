@@ -309,6 +309,23 @@ def notify(findings, prev, now, limits, uncertain):
     return new, events
 
 
+def execution_state(row, actor, coverage):
+    """Display only. Preserve durable reservations and independent runtime counts."""
+    if row["state"] != "running":
+        return row["state"]
+    if actor is None:
+        return "launch_wait" if coverage == "complete" else "unknown"
+    if actor["role"] != row["role"] or (actor.get("thread") and actor["thread"] != row["thread"]):
+        return "unknown"
+    if actor["state"] == "starting":
+        return "launch_wait"
+    if actor["state"] in TERMINAL:
+        return "callback_wait"
+    if actor["state"] == "running" and actor.get("thread") == row["thread"]:
+        return "running"
+    return "unknown"
+
+
 def assess(project, payload, *, now=None, local_host=False):
     if now is None:
         now = datetime.now(UTC)
@@ -508,6 +525,7 @@ def assess(project, payload, *, now=None, local_host=False):
                     "Freeze new launches and investigate without changing existing grants.", domain="runtime")
         else:
             actors = {}
+        stats["launch_wait_total"] = 0
         for job, r in active.items():
             wait = age(r, job)
             starts = [safe_time(v.get("at"), now) for v in history.get(r["issue"], [])
@@ -515,7 +533,10 @@ def assess(project, payload, *, now=None, local_host=False):
             starts = [t for t in starts if t is not None]
             stage_age = seconds(now, min(starts)) if starts and r["state"] == "running" else wait
             a = actors.get(job)
-            stats["jobs"].append({"job": job, "issue": r["issue"], "role": r["role"], "state": r["state"],
+            phase = execution_state(r, a, runtime["coverage"])
+            if phase == "launch_wait":
+                stats["launch_wait_total"] += 1
+            stats["jobs"].append({"execution_state": phase, "job": job, "issue": r["issue"], "role": r["role"], "state": r["state"],
                                   "thread": r.get("thread"), "scope": r.get("scope", []),
                                   "quality_pending": bool(r.get("quality_pending")),
                                   "seconds_since_transition": wait, "stage_seconds": stage_age,
