@@ -161,12 +161,26 @@ def receipt(q,r):
     from .issue_store import encode
     return sha(data(r)) if r["role"]=="inspection" else sha(encode(r,q.project).encode())
 
-def observed_time(value,enforce_fresh=True):
+def terminal_ingress(x):
+    # Producer-local clock only. Bind it to the exact record before loading
+    # remote history. Never persist it or accept a timestamp from the caller.
+    return (datetime.now(UTC),sha(data(x)))
+
+
+def terminal_time(x, ingress):
+    if ingress is None:
+        return observed_time(x["observed_at"])
+    received,checksum = ingress
+    need(sha(data(x))==checksum,"TERMINAL_RECORD_CHANGED")
+    return observed_time(x["observed_at"],received=received)
+
+
+def observed_time(value,enforce_fresh=True,*,received=None):
     need(type(value) is str, "DURABLE_TIME")
     try: t=datetime.fromisoformat(value)
     except ValueError: raise ValueError("DURABLE_TIME") from None
     need(t.tzinfo is not None, "DURABLE_TIME")
-    age=(datetime.now(UTC)-t).total_seconds()
+    age=((received or datetime.now(UTC))-t).total_seconds()
     need(age>=0 and (not enforce_fresh or age<=FRESH_SECONDS), "DURABLE_OBSERVATION_STALE")
     return age
 
@@ -288,7 +302,7 @@ def observe(q,x):
     # advancing its semantic state or refreshing its observed freshness.
     if not receipt_is_new(records(q),row,obs):
         return dict(replayed=True,state=row["state"],seq=q.board["seq"],launch=False,run=False)
-    observed_time(x["observed_at"])
+    terminal_time(x,getattr(q,"_terminal_ingress",None) if state=="terminal" else None)
     need(datetime.fromisoformat(obs["observed_at"])>=datetime.fromisoformat(row["created_at"]),
          "DURABLE_OBSERVATION_BEFORE_INTENT")
     if old:

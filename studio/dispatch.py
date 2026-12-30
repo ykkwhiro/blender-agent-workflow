@@ -1101,8 +1101,16 @@ class Queue:
         if r["role"]=="review" and cmd in ("start","resume"):
             need(direct_worker.dependencies_current(self,r), "STALE_DIRECT_WORKER_PLAN")
         if cmd=="finish" and hold_retry.FIELD in r:
-            need(getattr(self,"_observed_model",None)==hold_retry.request(r)==hold_retry.MODEL,
-                 "ASTRA_TERMINAL_REQUIRED")
+            study = getattr(self,"_work_study",None)
+            if study is None:
+                need(getattr(self,"_observed_model",None)==hold_retry.request(r)==hold_retry.MODEL,
+                     "ASTRA_TERMINAL_REQUIRED")
+            else:
+                need(r["role"]=="research" and r.get("study_only") and not r.get("study")
+                     and r["job"]==study["job"] and x.get("verdict")=="studied"
+                     and study["study_receipt"]["requested_model"]==hold_retry.request(r)==hold_retry.MODEL,
+                     "WORK_STUDY_ONLY")
+                r["work_study_v1"]=study["study_receipt"]
         if cmd=="start" and hold_retry.FIELD in r:
             need(getattr(self,"_requested_model",None)==hold_retry.request(r)==hold_retry.MODEL,
                  "ASTRA_HOST_REQUIRED")
@@ -1722,8 +1730,11 @@ def main():
     )
     need(type(x) == dict, "OBJECT_REQUIRED")
     if a.allow_role is not None: x = {"allowed_roles": a.allow_role}
-    return verified_handle(Queue(GitHub(a.live and not readonly, load(a.config)),
-                  research_only=a.research_only,local_host=a.local_host),a.action,x)
+    ingress = durable.terminal_ingress(x) if a.action=="durable-observe" and x.get("state")=="terminal" else None
+    queue = Queue(GitHub(a.live and not readonly, load(a.config)),
+                  research_only=a.research_only,local_host=a.local_host)
+    queue._terminal_ingress = ingress
+    return verified_handle(queue,a.action,x)
 
 
 if __name__ == "__main__":

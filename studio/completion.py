@@ -61,7 +61,15 @@ def durable_validate(q,o,c,p):
     return row
 
 
-def native_validate(q,x,p):
+def ingress(body):
+    obs=body.get("observation")
+    if body.get("kind")=="native":
+        return durable.terminal_ingress(body.get("terminal"))
+    if type(obs) is dict and obs.get("state")=="terminal":
+        return durable.terminal_ingress(obs)
+
+
+def native_validate(q,x,p,arrival=None):
     need(type(x) is dict and "job" in x,"COMPLETION_NATIVE_FIELDS")
     expected=native_contract(q,x["job"])
     row=q.active_rows[x["job"]]
@@ -72,7 +80,7 @@ def native_validate(q,x,p):
     need(all(x[k]==v for k,v in expected.items()),"COMPLETION_NATIVE_STALE")
     need(durable.ident(x["turn"]) and x["outcome"] in ("completed","failed","cancelled")
          and durable.digest(x["provider_evidence"]) and x["provider_receipt"]==native_receipt(x),"COMPLETION_NATIVE_EVIDENCE")
-    durable.observed_time(x["observed_at"])
+    durable.terminal_time(x,arrival)
     need(datetime.fromisoformat(x["observed_at"])>=datetime.fromisoformat(row["at"]),"COMPLETION_NATIVE_BEFORE_ROW")
     payload_check(x["operation"],x["payload"],row["role"],p)
     need(x["operation"]!="finish" or x["outcome"]=="completed","COMPLETION_TERMINAL_REQUIRED")
@@ -90,11 +98,12 @@ def execute(session,action,x):
         need(set(x)=={"project","job"},"COMPLETION_CONTRACT_FIELDS")
         q,_=session.snapshot();need(x["project"]==q.project.identity,"COMPLETION_PROJECT")
         return {"native_contract":native_contract(q,x["job"]),"launch":False,"run":False}
+    arrival=ingress(x)
     q,tip=session.snapshot()
-    return complete(session,q,tip,x)
+    return complete(session,q,tip,x,arrival=arrival)
 
 
-def complete(session,q,tip,x,*,fence=None):
+def complete(session,q,tip,x,*,fence=None,arrival=None):
     """One authenticated callback and refill. A journalled host only reserves."""
     need(session.live and not session.research_only,"COMPLETION_REQUIRES_LIVE_PRODUCER")
     kind=x.get("kind");need(kind in ("durable","native") and set(x)==({"kind","dispatch","observation","callback"} if kind=="durable" else {"kind","dispatch","terminal"}),"COMPLETION_FIELDS")
@@ -104,10 +113,10 @@ def complete(session,q,tip,x,*,fence=None):
     if kind=="durable":
         o=x["observation"];c=x["callback"];durable_validate(q,o,c,p)
     else:
-        t=x["terminal"];native_validate(q,t,p)
+        t=x["terminal"];native_validate(q,t,p,arrival)
     if fence is not None:
         fence()
-    return _chain(session,q,tip,p,kind,x,reserve_only=fence is not None)
+    return _chain(session,q,tip,p,kind,x,reserve_only=fence is not None,arrival=arrival)
 
 
 def reserve_next(session, dispatch, expected):
@@ -124,7 +133,7 @@ def reserve_next(session, dispatch, expected):
     return _chain(session,q,tip,policy(dispatch,q),None,{})
 
 
-def _chain(session,q,tip,p,kind,x,*,reserve_only=False):
+def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=None):
     project=q.project
     o,c,t=x.get("observation"),x.get("callback"),x.get("terminal")
     out={"project":project.identity,"completion_confirmed":False,"launch":False,"run":False,"steps":[]}
@@ -141,15 +150,22 @@ def _chain(session,q,tip,p,kind,x,*,reserve_only=False):
         return out|{"phase":phase,"reason":reason}|kw
     try:
         if kind=="durable":
-            step("durable-observe",o)
+            def bind_ingress(current):
+                if arrival is not None:
+                    current._terminal_ingress=arrival
+            step("durable-observe",o,precheck=bind_ingress)
             phase="callback"
             done=step("durable-callback",c,precheck=lambda q:durable_validate(q,o,c,p))
-        elif kind=="native":
+        elif kind in ("native","work_study"):
             def rebind(current):
                 # Rebind the validated terminal on the fresh pre-CAS tip.
                 need(native_contract(current,t["job"])=={k:t[k] for k in NATIVE_FIELDS},
                      "COMPLETION_NATIVE_STALE")
-                current._observed_model=t.get("actual_model")
+                if kind=="work_study":
+                    need(study_check(current)==t,"WORK_STUDY_CHANGED")
+                    current._work_study=t
+                else:
+                    current._observed_model=t.get("actual_model")
             done=step(t["operation"],t["payload"]|{"job":t["job"],"thread":t["thread"]},
                       precheck=rebind)
         if kind is not None:

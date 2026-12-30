@@ -67,7 +67,11 @@ class ProducerSession:
     def _one(self,action,payload,*,expected=None,confirm_claim=False,precheck=None,readback=None):
         readonly=action in ("queue","check","durable-status")
         need(readonly or self.live or action in ("repair-created","migrate-ledger"),"USE_QUEUE_FOR_READ_ONLY")
+        from . import durable
+        incoming = action=="durable-observe" and payload.get("state")=="terminal"
+        ingress = durable.terminal_ingress(payload) if incoming else None
         project,store,queue,refkey=self._open(readonly)
+        queue._terminal_ingress = ingress
         if expected is not None:
             need((project.identity,queue.rev,queue.board["seq"],sha(data(queue.board)),sha(data(project.cfg)))==expected,
                  "COMPLETION_SNAPSHOT_CHANGED")

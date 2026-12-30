@@ -320,12 +320,13 @@ class EventHost:
         """Trusted host events only. Never accept free-form worker commands."""
         return self._handle(event)
 
-    def _handle(self, event, origin=None, *, approved=None, research_clearance=None):
+    def _handle(self, event, origin=None, *, approved=None, research_clearance=None, study_check=None):
         need(type(event) is dict and set(event) == {"version","project","id","type","body"}
              and event["version"] == "host-event.v1" and event["project"] == self.project
              and durable.ident(event["id"]) and type(event["body"]) is dict, "HOST_EVENT")
         kind, body = event["type"], deepcopy(event["body"])
         need(kind in ("poll","finding","durable-finding","terminal","retry","input-release","input-fail"), "HOST_TYPE")
+        arrival = completion.ingress(body) if kind=="terminal" else None
         key = self.project, event["id"]
         checksum = sha(data(event | {"body":body}))
         # Commit a fence before the first possible CAS. A lost reply never implies retry.
@@ -354,7 +355,16 @@ class EventHost:
                 if approved is not None:
                     need(kind=="terminal" and approved==sha(data(body)), "HOST_REVIEW_BINDING")
                     policy = policy | {"allow_review_pass":True}
-                step = completion.complete(self.session,q,tip,body | {"dispatch":policy},fence=fence)
+                if study_check is not None:
+                    need(kind=="terminal" and approved is None and policy["max_steps"]==0,
+                         "WORK_STUDY_POLICY")
+                    terminal = study_check(q)
+                    fence()
+                    step = completion._chain(self.session,q,tip,completion.policy(policy,q),
+                                             "work_study",dict(terminal=terminal),
+                                             reserve_only=True,study_check=study_check)
+                else:
+                    step = completion.complete(self.session,q,tip,body | {"dispatch":policy},fence=fence,arrival=arrival)
             elif kind == "durable-finding":
                 need(body.get("operation") == "report-finding", "HOST_FINDING")
             elif kind == "retry":
@@ -385,6 +395,8 @@ class EventHost:
         if kind in ("terminal","input-fail"):
             if step.get("reconcile") or not step["completion_confirmed"]:
                 return reply | {"reconcile":True, "reason":step["reason"]}
+            if study_check is not None:
+                reply["study_receipt"] = terminal["study_receipt"]
             done = step["completion"]
             reply.update(completion_confirmed=True, state=done["state"], seq=done["seq"],
                          released=done.get("released", False))

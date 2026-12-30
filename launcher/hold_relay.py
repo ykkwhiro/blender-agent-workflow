@@ -1,4 +1,4 @@
-"""One-shot read-only Work handoff by the sole producer. No provider or callback."""
+"""One-shot read-only Work handoff and trusted study intake. No provider calls."""
 import argparse
 import fcntl
 import json
@@ -160,7 +160,102 @@ def report(h,job,reply=None):
                     (h.project,"relay-turn-"+sha(data([record["thread"],record["turn"]])),stored[0],data(dict(job=job)).decode()))
                 h.db.execute("UPDATE events SET result=? WHERE project=? AND id=?",
                              (data(record).decode(),*key))
+    if reply is None:
+        saved = h.db.execute("SELECT result FROM events WHERE project=? AND id=?",
+                             (h.project,"result-"+job)).fetchone()
+        if saved and saved[0]:
+            done = json.loads(saved[0])
+            if done.get("study_receipt") and done.get("completion_confirmed"):
+                record.update(status="study_received",study_receipt=done["study_receipt"],
+                              completion_confirmed=True,seq=done["seq"],state=done["state"])
     return record | dict(job=job,requested_model=hold_retry.MODEL)
+
+
+def complete_study(h,job,evidence):
+    """Sole host imports its own official Work observations, never a worker attestation."""
+    from datetime import datetime, UTC
+    from launcher.ticket_context import result
+    from studio import research_evidence
+
+    need(type(evidence) is dict and set(evidence)-{"progress"}=={"idle","request","admission","terminal","observed_at"},
+         "WORK_STUDY_FIELDS")
+    idle,request,ack,end = (evidence[k] for k in ("idle","request","admission","terminal"))
+    need(all(type(v) is dict for v in (idle,request,ack,end)), "WORK_STUDY_FIELDS")
+    receipt = report(h,job)
+    model = hold_retry.MODEL
+    thread = receipt["thread"]
+    turn = receipt.get("turn")
+    need(receipt["status"] in ("admission_reported","study_received") and receipt["actual_model"] is None
+         and idle==dict(threadId=thread,status="idle",model=model)
+         and set(request)=={"threadId","model","input"} and request["threadId"]==thread
+         and request["model"]==model and sha(data(request))==receipt["request_sha256"],
+         "WORK_STUDY_REQUEST")
+    need(durable.ident(turn) and receipt["admissionOutcome"]=="started"
+         and ack==dict(threadId=thread,turnId=turn,admissionOutcome="started"),
+         "WORK_STUDY_ADMISSION")
+    need(set(end)=={"threadId","turnId","status","startedAt","completedAt","answer"}
+         and end["threadId"]==thread and end["turnId"]==turn and end["status"]=="completed"
+         and type(end["answer"]) is dict and end["answer"].get("verdict")=="studied",
+         "WORK_STUDY_TERMINAL")
+    # Some official readers observe an intermediate state. Do not infer it
+    # from admission, and never combine different turns or start times.
+    if "progress" in evidence:
+        need(evidence["progress"]==dict(threadId=thread,turnId=turn,status="inProgress",
+                                        startedAt=end["startedAt"]), "WORK_STUDY_PROGRESS")
+
+    def instant(v):
+        if type(v) in (int,float):
+            return datetime.fromtimestamp(v,UTC)
+        need(type(v) is str,"WORK_STUDY_TIME")
+        stamp = datetime.fromisoformat(v)
+        need(stamp.tzinfo is not None,"WORK_STUDY_TIME")
+        return stamp
+
+    # Check the host's observation once, before potentially long ledger reads.
+    # Do not replace the original completion time or refresh an old observation.
+    durable.observed_time(evidence["observed_at"])
+    started = instant(end["startedAt"])
+    need(started<=instant(end["completedAt"])<=instant(evidence["observed_at"]),"WORK_STUDY_TIME")
+    stamp = dict(requested_model=model,actual_model=None,model_verified=False,
+                 request_sha256=receipt["request_sha256"],admission=ack["admissionOutcome"],
+                 turn_sha256=sha(data([thread,turn])),started_at=end["startedAt"],
+                 completed_at=end["completedAt"],observed_at=evidence["observed_at"],
+                 evidence_sha256=sha(data(evidence)))
+    if "progress" in evidence:
+        stamp["progress"] = "inProgress"
+
+    def verify(q):
+        contract = completion.native_contract(q,job)
+        row = q.active_rows[job]
+        need(q.project.cfg.get(hold_retry.FIELD) and hold_retry.request(row)==model
+             and row["role"]=="research" and row.get("study_only") and not row.get("study")
+             and contract["thread"]==thread and instant(row["at"])<=started
+             and work_routes.pinned(q,row)["mode"]=="native", "WORK_STUDY_JOB")
+        for key in ("launch-"+job,"relay-turn-"+stamp["turn_sha256"]):
+            saved = h.db.execute("SELECT digest FROM events WHERE project=? AND id=?",
+                                 (h.project,key)).fetchone()
+            need(saved and saved[0]==sha(data(contract)),"WORK_STUDY_BINDING")
+        n = row["issue"]
+        marker = row[hold_retry.FIELD]
+        need(row["basis"]==q.basis and marker["source"]==q.info[n]["source"]
+             and marker["inputs"]==sha(data(research_intake.study_inputs(q,n,row)))
+             and n in q.managed and not q.info[n]["blocked"],"WORK_STUDY_CHANGED")
+        j = q.job(row)
+        packet = context(j)
+        need(packet["status"]=="ready" and packet["context"]["task"]=="research"
+             and not packet["context"]["allow_edit"] and
+             request["input"].endswith("context.json SHA256 "+packet["context_sha256"]+"\n"),
+             "WORK_STUDY_CONTEXT")
+        op,payload = result(dict(run=True,job=j),packet,end["answer"])
+        need(op=="finish" and research_evidence.prepare(q,row,payload),"WORK_STUDY_INPUTS")
+        return contract | dict(operation=op,payload=payload,study_receipt=stamp)
+
+    event = dict(version="host-event.v1",project=h.project,id="result-"+job,type="terminal",
+                 body=dict(terminal=dict(job=job,study_receipt=stamp)))
+    reply = h._handle(event,study_check=verify)
+    return reply | dict(job=job,study_receipt=stamp,
+                        status="study_received" if reply.get("completion_confirmed") else "reconcile")
+
 
 
 def main(argv=None):
@@ -175,6 +270,8 @@ def main(argv=None):
     action.add_argument("--approved",type=Path,help="Private operator-approved read-only batch")
     action.add_argument("--record",metavar="JOB",help="Record the Work response from stdin")
     action.add_argument("--status",metavar="JOB")
+    action.add_argument("--complete-study",metavar="JOB",
+                        help="Sole producer only. Import verified idle Work send and same-turn study from stdin")
     args = parser.parse_args(argv)
     project = load(args.config)
     if args.preview or args.approved:
@@ -192,7 +289,9 @@ def main(argv=None):
             policy = dict(native_roles=["research"],durable_actors=[],max_steps=0,allow_review_pass=False)
             h = EventHost(ProducerSession(args.config,True),project.identity,policy,args.journal)
             try:
-                if args.approved:
+                if args.complete_study:
+                    out = complete_study(h,args.complete_study,json.load(sys.stdin,object_pairs_hook=unique))
+                elif args.approved:
                     out = issue(h,jsonfile(args.approved),root,args.reserve_bytes)
                 else:
                     out = report(h,args.record or args.status,
