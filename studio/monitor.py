@@ -20,6 +20,7 @@ from .dispatch import Queue
 from .issue_store import GitHub, decode
 from .project import load
 from .basis import ModelBasis
+from .promotion import effective_basis, unpublished
 
 VERSION = 1
 DEFAULT_THRESHOLDS = {
@@ -74,6 +75,14 @@ def safe_time(value, now):
         return None
 
 
+def lock_start(history, worker, now):
+    # Direct workers receive no reservation until worker_prepared succeeds.
+    starts = [safe_time(row.get("at"), now) for row in history
+              if row.get("job") == worker and not row.get("planning")
+              and row.get("event") in ("claim", "resume", "worker_prepared")]
+    return min((value for value in starts if value is not None), default=None)
+
+
 def thresholds(x):
     result = DEFAULT_THRESHOLDS.copy()
     if not isinstance(x, dict) or set(x) - set(result):
@@ -93,6 +102,10 @@ class Snapshot:
         self.ref = snapshot["ref"]
         self.board = snapshot["board"]
         self.issues = snapshot["issues"]
+        from .ledger import acknowledged, witness
+        if self.board.get("version")==4:
+            witness(self,self.ref,self.board)
+        acknowledged(self,self.ref,self.board)
         if self.ref is not None and not re.fullmatch("[0-9a-f]{40}", self.ref):
             raise ValueError("SNAPSHOT_REF")
         if self.ref is None and self.board.get("seq") != 0:
@@ -197,6 +210,7 @@ def record_history(project, queue, now):
     """
     rows = {}
     bad = []
+    hidden = unpublished(queue)
     for n, issue in queue.issues.items():
         head = queue.rows.get(n)
         if not head:
@@ -208,15 +222,26 @@ def record_history(project, queue, now):
                     or not c["body"].startswith(project.record_marker)):
                 continue
             try:
+                if queue.board["version"] == 4 and c["body"].startswith(project.record_marker+"\nWorkflow display v4 "):
+                    continue
                 r = decode(c["body"], project)
                 if (r.get("issue") != n or type(r.get("seq")) is not int
                         or r["seq"] > head["seq"] or r["seq"] < 1):
                     raise ValueError("noncanonical_history")
+                if sha(c["body"].encode()) in hidden:continue
                 if r["seq"] in by_seq and by_seq[r["seq"]] != r:
                     raise ValueError("conflicting_history")
                 by_seq[r["seq"]] = r
             except (ValueError, TypeError, KeyError, IndexError):
                 malformed = True
+        if queue.board["version"] == 4:
+            from .ledger import receipt
+            for h, event in queue.board["ledger"]["events"].items():
+                if h not in hidden and event["ticket"]["issue"] == n:
+                    r = receipt(queue.board, h, project)
+                    if by_seq.get(r["seq"], r) != r:
+                        malformed = True
+                    by_seq[r["seq"]] = r
         if malformed:
             bad.append(n)
             continue
@@ -334,7 +359,7 @@ def assess(project, payload, *, now=None):
             raise ValueError("SNAPSHOT_STALE")
         queue = Queue(Snapshot(project, snapshot))
         stats.update(snapshot_status="verified", seq=queue.board["seq"], ref=queue.rev,
-                     captured_at=fmt(captured), basis=queue.basis)
+                     captured_at=fmt(captured), basis=effective_basis(queue))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         code = classify_error(exc)
         add(code, "board", "error", "Queue could not be safely verified.",
@@ -359,7 +384,16 @@ def assess(project, payload, *, now=None):
     if queue is not None:
         active = queue.active_rows
         status = queue.status()
+        if status.get("pending_promotion"):
+            plan = status["pending_promotion"]
+            stats["basis"] = status["basis"]
+            add("PROMOTION_RECONCILE_REQUIRED", plan["issue"], "error",
+                "Working-basis confirmation is missing.",
+                {"issue":plan["issue"],"seq":plan["seq"],"revision":plan["revision"]},
+                "Verify the pending promotion and reconcile the exact state before dispatch.")
         history, bad_history = record_history(project, queue, now)
+        from .flow_metrics import report
+        stats["flow"] = report(queue, history, bad_history, runtime, now)
         if bad_history:
             add("HISTORY_UNCERTAIN", "records", "warning", "Some historical receipt sequences cannot be confirmed.",
                 {"issues": bad_history}, "Verify historical receipts before inferring recurring failure.", domain="history")
@@ -381,13 +415,13 @@ def assess(project, payload, *, now=None):
         stats["nominal_free_total"] = max(0, project.total_limit - len(active))
         if project.workflow:
             stats["outbox"]=status.get("outbox",{})
-            stats["inspection_events"]=[{k:r.get(k) for k in ("event","basis","perspective","state","thread","job","reason")} for r in queue.inspections.values()]
+            stats["inspection_events"]=[{k:r.get(k) for k in ("event","basis","perspective","state","thread","job","reason")} for r in status["inspection_events"]]
             for r in queue.inspections.values():
                 if any(f["state"]=="posting" for f in r["findings"]):
                     add("ISSUE_CREATION_PENDING",r["event"],"warning" if stats["outbox"].get("hard_block") else "info","Inspection finding Issue publication requires receipt reconciliation.",{"event":r["event"]},"Find the exact marker; never blindly repeat the POST.")
         stats["jobs"] = []
         stats["reservations"] = []
-        reserved_rows = [r for r in queue.rows.values() if project.component
+        reserved_rows = [r for r in queue.rows.values() if project.component and "release_proof" not in r and not r.get("planning")
                          and r.get("state") in ("assigned", "running", "review_wait")
                          and r.get("role") in ("worker", "review")]
         whole = [r for r in reserved_rows if project.whole(r.get("scope"))]
@@ -399,7 +433,7 @@ def assess(project, payload, *, now=None):
                 {"whole_issues": stats["whole_exclusive"],
                  "reserved_issues": [r["issue"] for r in reserved_rows]},
                 "Freeze new claims and reconcile exact board/receipt ownership.")
-        if status["status"] == "needs_repair":
+        if status["status"] == "needs_repair" and queue.missing:
             n = queue.missing["issue"]
             wait = age(queue.rows[n], n)
             sev = "warning" if wait is None or wait >= limits["pending_receipt_s"] else "info"
@@ -487,7 +521,7 @@ def assess(project, payload, *, now=None):
                                   "seconds_since_transition": wait, "stage_seconds": stage_age,
                                   "observed_actor_state": a["state"] if a is not None else "unknown",
                                   "input_changed": queue.info[r["issue"]]["source"] != r["source"] if r["role"]!="inspection" else False,
-                                  "base_stale": r.get("basis") != queue.basis})
+                                  "base_stale": r.get("basis") != status["basis"]})
             if wait is None:
                 continue
             ev = {"job": job, "issue": r["issue"], "role": r["role"],
@@ -555,18 +589,16 @@ def assess(project, payload, *, now=None):
             if wait is None:
                 continue
             worker = r.get("worker_job", r.get("job"))
-            starts = [safe_time(v.get("at"), now) for v in history.get(n, [])
-                      if v.get("job") == worker and v.get("event") in ("claim", "resume")]
-            starts = [x for x in starts if x is not None]
-            lock_age = seconds(now, min(starts)) if starts else wait
+            start = lock_start(history.get(n, []), worker, now)
+            lock_age = seconds(now, start) if start is not None else wait
             stats["reservations"].append({"issue": n, "state": r["state"], "job": r.get("job"),
                                           "scope": r.get("scope"), "seconds": lock_age,
-                                          "duration_lower_bound": not bool(starts)})
+                                          "duration_lower_bound": start is None})
             if lock_age >= limits["reservation_s"]:
                 add("RESERVATION_LONG", n, "warning", "A model reservation has persisted for a long time.",
                     {"issue": n, "job": r.get("job"), "state": r["state"],
                      "scope": r.get("scope"), "seconds": lock_age,
-                     "duration_lower_bound": not bool(starts)},
+                     "duration_lower_bound": start is None},
                     "Inspect worker and review progress plus dependency constraints; reservation remains protected.")
         for r in queue.rows.values():
             if r.get("state") != "review_wait":
@@ -649,7 +681,8 @@ def main():
             if repo["full_name"] != project.repository or repo["private"] is not True:
                 raise ValueError("PRIVATE_REPO_REQUIRED")
             ref, board, issues = store.snapshot()
-            store.model.verify_source(store.api, board["basis"], metadata_only=True)
+            observed=Queue(Snapshot(project,dict(ref=ref,board=board,issues=issues)))
+            store.model.verify_source(store.api, effective_basis(observed), metadata_only=True)
             if store.board()[0] != ref:
                 raise ValueError("SNAPSHOT_CHANGED")
             payload["snapshot"] = {"ref": ref, "board": board, "issues": issues,

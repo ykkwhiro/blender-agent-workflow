@@ -51,7 +51,7 @@ def canonical_root(q,b):
 def history_schema(q,b):
     """Never infer absence from a malformed ancestor board."""
     from .inspection_flow import event_key
-    need(type(b) is dict and b.get("version")==3 and type(b.get("seq")) is int and b["seq"]>=0
+    need(type(b) is dict and b.get("version") in (3,4) and type(b.get("seq")) is int and b["seq"]>=0
          and type(b.get("project")) is str and re.fullmatch("[a-f0-9]{64}",b["project"])
          and type(b.get("active")) is dict and type(b.get("heads")) is dict
          and "pending" in b and type(b.get("inspection_events")) is dict,

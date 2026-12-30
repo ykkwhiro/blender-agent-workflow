@@ -74,8 +74,7 @@ CURVES segment bounding boxes (legacy splines conservatively use all
 control points and Bezier handles). If a segment intersects the minimum
 clearance envelope, explicit surface attachment exists, or an unsupported
 hair modifier/node graph prevents exclusion, the request is held with
-DYNAMIC_HAIR_DEPENDENCY; use explicit exclusive whole_blend fallback rather
-than manufacture a green plan. Recompute at rebase and after writing.
+DYNAMIC_HAIR_DEPENDENCY; require a jointly proven selector/attachment scope, or a separately authorized exclusive whole-model operation if genuinely necessary. Do not manufacture a green plan. Recompute at rebase and after writing.
 This is a conservative local geometric separation certificate, not proof
 that every animation or hair attachment is correct. Unknown hair relations
 remain held. No automatic hair root movement is performed in this stage.
@@ -101,3 +100,7 @@ basis must be re-read before preparing; demo config and fixture hashes must
 not be installed on a changed model. Live migration not executed here.
 Existing component/whole-block/material/image routes remain unchanged for
 projects without this opt-in.
+
+## Local vertex-color reservation (opt-in)
+
+Use the same `dynamic-prepare` / dynamic worker request / proposal / extend / review path. Set `allow_color:true, local_color_locks:true` on a trusted captured mesh policy; optionally set `max_color_edit` (<=2048 and <=max_halo) for local color only. The previous position/shape-key limits are unchanged. Existing color policies keep their original whole-attribute lock until explicitly migrated. See [RESERVATION_SCOPE.md](RESERVATION_SCOPE.md).

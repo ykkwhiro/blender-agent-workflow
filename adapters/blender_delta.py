@@ -49,8 +49,13 @@ def validate_config(project):
         if typ=="shape_key": required.add("key")
         if typ==legacy.TYPE:
             required.add("max_radius_change")
+            if "read_resources" in s:required.add("read_resources")
+            if "read_meshes" in s:required.add("read_meshes")
+            if "anchor_mode" in s:required.add("anchor_mode")
             legacy.validate_spec(s)
-            need(sum(t["type"]==legacy.TYPE and t["data"]==s["data"] for t in resources.values())==1,"LEGACY_CURVE_SINGLE_SELECTOR")
+            for k,t in resources.items():
+                if k==key or t["type"]!=legacy.TYPE or t["data"]!=s["data"]:continue
+                need(t["users"]==s["users"] and set(indices(s["indices"])).isdisjoint(indices(t["indices"])),"LEGACY_CURVE_SELECTOR_OVERLAP")
         if typ=="color": required.add("attribute")
         if typ=="hair_point" and "identity" in s:
             required.add("identity")
@@ -75,12 +80,17 @@ def resource_locks(s):
         # One exclusive Curve data lock; shared materials are immutable read
         # guards checked at rebase, not falsely shared write locks.
         out={"data:legacy_curve_point:"+s["data"]}|{"data:object_transform:"+n for n in s["users"]}
+        if "read_resources" in s:
+            from .dynamic_vertices import read_prefix,mesh_read_prefix
+            out.update(read_prefix(k)+sha(data([typ,s["data"]])) for k in s["read_resources"])
+            out.update(mesh_read_prefix(k)+sha(data([typ,s["data"]])) for k in s.get("read_meshes",[]))
     elif typ in blocks.TYPES:
         out={"block:"+blocks.token(typ,s["data"])}|{"block:"+x for x in s["dependencies"]}|{"dependency:"+x for x in s["uv_groups"]}
         if typ=="hair_curves":out.add("data:hair_point:"+s["data"])
         if typ=="object":out.add("data:object_transform:"+s["data"])
     elif typ in ("mesh_vertex","shape_key"):
-        out={"point:mesh-point:"+s["data"]+":"+str(i) for i in indices(s["indices"])}
+        from .dynamic_vertices import mesh_write_prefix
+        out={"point:mesh-point:"+s["data"]+":"+str(i) for i in indices(s["indices"])}|{mesh_write_prefix(s["data"])+str(i) for i in indices(s["indices"])}
     elif typ=="color":
         out={"data:color:"+s["data"]+":"+s["attribute"]}
     else:
@@ -292,6 +302,8 @@ class Delta:
             for other in atomic[:i]:
                 need(not resource_locks(self.resources[k]).intersection(resource_locks(self.resources[other])),"OVERLAPPING_BLOCK_DEPENDENCY")
         need(not atomic or len(atomic)==len(changed),"MIXED_BLOCK_TYPED_PATCH_UNSUPPORTED")
+        curves=[self.resources[k]["data"] for k in changed if self.resources[k]["type"]==legacy.TYPE]
+        need(len(curves)==len(set(curves)),"LEGACY_CURVE_SINGLE_SCOPE_PER_PATCH")
         return changed
     def apply(self, base, latest, scope, patch, output):
         old=self.run(base); changed=self.validate(base,scope,patch,state=old)

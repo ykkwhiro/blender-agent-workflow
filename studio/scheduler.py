@@ -6,6 +6,12 @@ from .api import need
 MODEL_LANE = {"worker", "review"}
 
 
+def research_load(project, ready, inflight):
+    used = ready + inflight
+    return {"ready": ready, "inflight": inflight, "used": used,
+            "limit": project.ready_backlog, "headroom": max(0, project.ready_backlog - used)}
+
+
 def admit(project, options, active_rows, ready_count, role=None):
     """Ranked options already exclude held/assigned rows and invalid input.
 
@@ -30,7 +36,7 @@ def admit(project, options, active_rows, ready_count, role=None):
             continue
         if not project.component and kind in MODEL_LANE and any(counts[k] for k in MODEL_LANE):
             continue
-        if kind == "research" and ready_count + counts["research"] >= project.ready_backlog:
+        if kind == "research" and not research_load(project, ready_count, counts["research"])["headroom"]:
             continue
         eligible.append(o)
     return eligible

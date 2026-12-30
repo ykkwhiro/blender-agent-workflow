@@ -93,16 +93,29 @@ class GitHub:
                 return
             page += 1
 
+    def state_blob(self, rev):
+        blob = self.api(f"contents/{FILE}?ref={rev}")
+        if blob.get("encoding") == "none":
+            # GitHub contents may withhold the bytes of a large state file.
+            blob = self.api("git/blobs/" + blob["sha"])
+        board = json.loads(base64.b64decode(blob["content"]), object_pairs_hook=unique)
+        if board["version"] == 4:
+            from .ledger import witness
+            witness(self, rev, board)
+        return board
+
     def board(self):
         refs = self.api("git/matching-refs/" + self.project.state_ref)
         rev = next(
             (r["object"]["sha"] for r in refs if r["ref"] == "refs/" + self.project.state_ref), None
         )
+        from .ledger import acknowledged
         if not rev:
+            acknowledged(self)
             return None, initial(self.project)
-        blob = self.api(f"contents/{FILE}?ref={rev}")
-        board = json.loads(base64.b64decode(blob["content"]), object_pairs_hook=unique)
-        need(board["version"] in (2, 3), "BAD_BOARD")
+        board = self.state_blob(rev)
+        need(board["version"] in (2, 3, 4), "BAD_BOARD")
+        acknowledged(self, rev, board)
         return rev, board
 
     def origin_ref(self,ref):
@@ -125,13 +138,13 @@ class GitHub:
             parent=commit["parents"][0]["sha"] if commit["parents"] else None
             need(not commit["parents"] or type(parent) is str and re.fullmatch("[a-f0-9]{40}",parent),
                  "REPAIR_HISTORY_PARENT")
-            blob=self.api(f"contents/{FILE}?ref={revision}")
-            board=json.loads(base64.b64decode(blob["content"]),object_pairs_hook=unique)
+            board=self.state_blob(revision)
             yield revision,board,parent
             revision=parent
 
-    def snapshot(self):
+    def snapshot(self, *, _retry=True):
         rev, board = self.board()
+        self._observed_board = board
         issues = {
             str(i["number"]): dict(i, notes=[])
             for i in self.pages("issues?state=all")
@@ -142,6 +155,8 @@ class GitHub:
             if n in issues:
                 issues[n]["notes"].append(note)
         for issue in issues.values():
+            if _retry and board["version"] == 4 and issue["comments"] != len(issue["notes"]):
+                return self.snapshot(_retry=False)
             need(
                 len({n["id"] for n in issue["notes"]})
                 == issue["comments"]
@@ -163,6 +178,14 @@ class GitHub:
     def verify_input(self, n, source, base, *, metadata_only=False):
         self.model.verify_source(self.api, base, metadata_only=metadata_only)
         current = self.api("issues/" + n)
+        board = getattr(self, "_observed_board", {})
+        if board.get("version") == 4 and current.get("comments") != source.get("comments"):
+            from .ledger import inputs
+            _, fresh, issues = self.snapshot()
+            need(fresh == board and n in issues and issues[n]["comments"] > source["comments"]
+                 and data(inputs({n:source}, board, self.project, {n})) ==
+                     data(inputs(issues, board, self.project, {n})), "SNAPSHOT_CHANGED")
+            return
         for key in (
             "title",
             "body",
@@ -242,6 +265,9 @@ class GitHub:
             return pointer
 
     def commit(self, previous, board):
+        if board["version"] == 4:
+            self.authorize()
+            need(previous and board["project"] == self.project.identity, "LEDGER_PARENT")
         # Two concurrent claims create sibling commits. Only one can fast-forward.
         tree = self.api(
             "git/trees",
@@ -267,11 +293,18 @@ class GitHub:
             },
         )
         tip = commit["sha"]
+        entry=board.get("basis_review_v1")
+        if board["version"]==4 or (entry and entry.get("repair_seq",entry["seq"])==board["seq"]):
+            from .ledger import witness
+            witness(self, tip, board, write=True)
         if previous:
             ack = self.api("git/refs/" + self.project.state_ref, "PATCH", {"sha": tip, "force": False})
         else:
             ack = self.api("git/refs", "POST", {"ref": "refs/" + self.project.state_ref, "sha": tip})
         need(ack["object"]["sha"] == tip, "UNCERTAIN_CLAIM")
+        if board["version"] == 4:
+            from .ledger import acknowledged
+            acknowledged(self, tip, board, publish=True)
         return tip
 
     def create_issue(self,title,body):
@@ -285,6 +318,9 @@ class GitHub:
 
 
 def read_records(board, issues, project=DEFAULT):
+    if board["version"] == 4:
+        from .ledger import read
+        return read(board, issues, project)
     rows = {}
     missing = None
     for n, h in board["heads"].items():

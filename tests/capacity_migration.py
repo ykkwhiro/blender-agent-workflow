@@ -77,7 +77,7 @@ class Capacity(unittest.TestCase):
         self.assertEqual({'project','seq','transition'},{k for k in after if after[k]!=original[1][k]})
         token=plan['plan_sha256']
         for case in ['paused_flag_missing','stale_plan','new_tip','changed_issue','conflict','uncertain','ok']:
-            read,write=Mock(),Mock()
+            read,write=Mock(project=self.a),Mock(project=self.b)
             rev,b,issues=deepcopy(self.snap)
             if case=='changed_issue':issues['23']['body']+='!'
             read.state_history.return_value=[(rev if seq==b["seq"] else format(seq+1,"040x"),

@@ -52,16 +52,39 @@ independent reviewer rules are unchanged.
    preserving old heads/history/events except the ordinary review finish and
    the newly appended inspection cohort. The review record contains plan,
    approval, provenance and new dependency/attribute fingerprints. Old
-   config is fenced immediately. Never retry on ambiguous commit/comment ACK:
-   read the exact state ref under the target config; use the usual exact
-   receipt recovery if CAS landed without its comment.
+   config is fenced immediately. The common host promotion check compares
+   the source and linked plan inputs, exact receipts, candidate, QA and
+   first parent again before confirming the new working basis. The target
+   config must use the same trusted host and private witness directory.
+   An uncertain response exits with status 2. Never replay the apply call
+   on an ambiguous commit or comment acknowledgement.
 6. Verify the target queue/readback before restarting the launcher. This
    advances the working basis only; it does not merge or formally adopt
    unrelated files. Existing ready research authored on the old basis
    is revalidated by normal scheduling. Old inspections remain unchanged.
    Historical supersession proof may conservatively decline histories
    crossing this new combined transaction; it must not skip old work without
-   proof. No automatic rollback or further policy conversion is included.
+   proof.
+
+## Recovery on the same trusted host
+
+Keep both pinned configurations. Read the state ref before resuming work.
+If the CAS did not land, check the original review under SOURCE. If the
+target identity was committed, use TARGET for queue and recovery commands.
+A pending promotion shows the previous basis and blocks dispatch. If the
+exact v3 comment is missing, stop its sender and run the standard repair
+with the current sequence. Fetch queue again after repair. Pass only the
+current pending_promotion object on stdin to the authorized dispatch
+reconcile-promotion command. It quarantines the reviewed candidate, checks
+the old selector configuration against both config hashes and the original
+basis, and restores the source project identity and inspection set in one
+compensating CAS. Check the returned project and the source queue before
+restarting the original configuration. Do not continue using the expanded
+selectors on an old model. The review history is retained. A successful
+confirmation cannot be rolled back with this command.
+
+Test recovery with `PYTHONPATH=.:tests python3 tests/combined_approval_test.py`.
+
 
 Neutral verification: `python tests/whole_dependency_test.py` and
 `python tests/whole_dependency_negative.py` and

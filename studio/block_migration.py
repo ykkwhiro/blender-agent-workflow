@@ -1,6 +1,7 @@
 """Drained additive material/image capability migration. Plan-only by default."""
 import argparse,subprocess,sys
 from copy import deepcopy
+from . import same_ref
 from .api import data,need,sha
 from .capacity_migration import checked,prepare
 from .issue_store import GitHub
@@ -24,7 +25,7 @@ def validate_pair(old,new):
 
 def migrate(old,new,reader,writer=None,*,expected=None,stopped=False,validator=validate_pair,kind="block-v1"):
     snapshot=reader.snapshot()
-    verify_migration_history(reader,snapshot)
+    verify_migration_history(reader,snapshot,audit_legacy=old.workflow)
     before=checked(old,*snapshot)
     need(all(x["state"] in ("reviewed","held","duplicate") for x in before.rows.values()),"DRAIN_REQUIRED")
     after,plan=prepare(old,new,*snapshot,validator=validator,kind=kind)
@@ -45,11 +46,13 @@ def migrate(old,new,reader,writer=None,*,expected=None,stopped=False,validator=v
     writer.authorize()
     need(reader.snapshot()==snapshot,"SOURCE_CHANGED")
     writer.model.verify_source(writer.api,basis)
+    same_ref.preflight(new,after)
     try:
-        writer.commit(snapshot[0],after)
+        tip=writer.commit(snapshot[0],after)
         rev,b,issues=writer.snapshot()
         need(rev!=snapshot[0] and b==after,"READBACK_MISMATCH")
         need(checked(new,rev,b,issues).rows==before.rows,"RECORD_MISMATCH")
+        same_ref.seal(old,new,writer,snapshot,tip,(rev,b,issues),plan,expected)
         return dict(plan,published=True,receipt_verified=True,published_ref=rev)
     except Exception as exc:raise RuntimeError("UNCERTAIN_PUBLICATION_CHECK_REF_BEFORE_RETRY") from exc
 

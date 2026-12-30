@@ -65,14 +65,18 @@ def describe(project):
                 scopes=sorted(k for k,keys in project.scopes.items() if set(keys).intersection(legacy)),
                 resources={k:dict(data=s["data"],users=s["users"],indices=s["indices"],max_change=s["max_change"],
                                   max_radius_change=s["max_radius_change"]) for k,s in sorted(legacy.items())},
-                locks="whole existing Curve data and its single Object transform; material content is a read guard",
-                limits="Non-cyclic 3D NURBS/POLY, existing point xyz and radius only. Root and ambiguous-root splines fixed; topology/settings/weight/tilt/materials/shape keys fixed. Actual Blender float values checked after write and reload. Mesh modifier/driver/evaluated-surface changes reject stale rebase.",
-                fallback="whole_blend exclusive for unsupported geometry, root changes, or mixed transactions; hold if exclusive lane is not configured",
+                locks="whole existing Curve data and its single Object transform; actual optional shared material/image/node-group and evaluated Mesh geometry/transform read markers conflict with writers but not other readers",
+                limits="Non-cyclic 3D NURBS/POLY, existing point xyz and radius only. First-two anchor opt-in protects both; same Curve subscopes serialize and cannot edit another anchor. Topology/settings/weight/tilt/materials/shape keys fixed. Actual Blender float values checked after write/reload. Mesh modifier/driver/evaluated-surface changes reject stale rebase.",
+                fallback="Unregistered selector requires research/registration; explicit whole_blend only for genuinely global separately authorized change",
                 post_save_audit=True)
             out["capabilities"]["parallel_model_edit"]["limits"] += " Existing legacy Curve xyz/radius edits are available when configured; independent Curve data may use disjoint reservations."
-            out["installation"]["verify"].append("python tests/legacy_curve_points_test.py")
+            out["installation"]["verify"] += ["python tests/legacy_curve_points_test.py","python tests/legacy_anchor_test.py"]
         if project.model.get("dynamic_v1"):
-            out["capabilities"]["dynamic_vertices"]={"status":"available","entry":"research finish vertex_request / studio.delta_cli dynamic-prepare / proposal / preview","types":["mesh_vertex","shape_key"]+(["color"] if project.model["dynamic_v1"].get("allow_color") else []),"locks":"edited IDs plus finite adjacency halo; all relative key closures share mesh-point locks","fallback":"hold or exclusive whole_blend when attachment relationship is not safely excluded"}
+            out["capabilities"]["dynamic_vertices"]={"status":"available","entry":"research finish vertex_request / studio.delta_cli dynamic-prepare / proposal / preview","types":["mesh_vertex","shape_key"]+(["color"] if project.model["dynamic_v1"].get("allow_color") else []),"locks":"edited IDs plus finite adjacency halo; all relative key closures share mesh-point locks","fallback":"hold or explicit exclusive whole_blend when whole work is genuinely necessary; unknown selector requires registration",
+                "local_color_locks":bool(project.model["dynamic_v1"].get("local_color_locks")),
+                "color_local_contract":"Exact physical vertex/loop footprint, face dependency halo, shared material/image/UV read guards; static whole-color conflicts on that mesh. Use existing dynamic-prepare/worker reservation/extend."}
+            if project.model["dynamic_v1"].get("local_color_locks"):
+                out["installation"]["verify"] += ["python tests/local_color_dispatch_test.py","python tests/local_color_migration_test.py"]
     if project.hybrid:
         out["configuration"].update(model_update_strategy="typed_exclusive_v1",
                                     model_lane=["parallel_disjoint_workers","single_integration_reviewer","exclusive_whole"])
@@ -93,6 +97,13 @@ def describe(project):
             "atomic_basis_and_config":True}
 
     if project.workflow:
+        out["capabilities"]["direct_worker_planning"]={"status":"available" if project.cfg.get("direct_worker_v1") else "optional",
+            "enabled":bool(project.cfg.get("direct_worker_v1")),
+            "entry":"screen finish -> worker start (allow_edit=false) -> prepare-worker -> worker finish / review",
+            "requires":["native trusted worker adapter with read-only planning turn","same job/actor","screen and current basis","verified CAS grant"],
+            "fallback":"specialist research only when planner explicitly requests it; no implicit whole or unsupported scope",
+            "limits":"Current one-shot durable worker endpoint cannot change sandbox or resume an edit turn under same job; incompatible with direct_worker_v1 until a tested continuation adapter is connected."}
+        out["installation"]["verify"] += ["python tests/direct_worker_test.py","python tests/direct_worker_host_test.py","python tests/direct_worker_proof_test.py"]
         out["capabilities"]["inspection"]={"status":"available","entry":"tick / inspection start/finish","perspectives":project.workflow["perspectives"],"requires":["trusted configured inspection role command","model basis events"]}
         out["capabilities"]["ticket_intake"]={"status":"available","entry":"inspection finish → durable Issue outbox","basis_events":True}
         out["capabilities"]["canonical_research_retry"]={"status":"available","entry":"retry → screened → fresh research claim","requires":["owner-authenticated canonical screen finish/start/assigned history","unchanged screening subject or proved plan-only replacement","fresh research basis/comparison/attestation"],"duplicate_resurrection":False,"old_unverifiable_history":"normal screen; no reuse"}
@@ -143,4 +154,16 @@ def describe(project):
     out["capabilities"]["human_review_ui"]={"status":"available","entry":"launcher.review_viewer","read_only":True,"requires":["local private viewer access","fresh queue/monitor and evidence snapshots"]}
     out["capabilities"]["doctor"]={"status":"available","entry":"studio.doctor","launches_llm":False}
     out["installation"]["verify"] += ["python tests/monitor_test.py","node tests/monitor_connector_test.js","python tests/monitor_service_test.py"]
+    if project.component:
+        out["capabilities"]["owner_ledger_v4"] = dict(
+            status="optional", entry="migrate-ledger", automatic_migration=False,
+            requires=["owner-authorized producer", "drained v3", "private local witness store"],
+            ticket_states=["open","blocked","resolved","duplicate"],
+            asynchronous_display="python -m studio.display_worker",
+            early_release="static typed mesh vertices with verified replay only",
+            remote_metadata_writer=False, final_adoption=False)
+    if project.workflow:
+        out["capabilities"]["incremental_findings"] = dict(
+            status="available", entry="report-finding", repair="reconcile-finding",
+            provider_requires="trusted active inspection adapter", model_edit=False)
     return out

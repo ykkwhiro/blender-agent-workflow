@@ -17,6 +17,13 @@ def validate_spec(s):
          math.isfinite(s["max_radius_change"]) and 0 < s["max_radius_change"] <= 10,
          "LEGACY_CURVE_RADIUS_LIMIT")
     need(type(s["users"]) is list and len(s["users"]) == 1, "LEGACY_CURVE_UNIQUE_USER")
+    need(s.get("anchor_mode","first_point") in ("first_point","first_two"),"LEGACY_ANCHOR_MODE")
+    if "read_resources" in s:
+        v=s["read_resources"]
+        need(type(v) is list and v==sorted(set(v)) and len(v)<=256 and all(type(x) is str and x.startswith(("block:material:","block:image:","block:node_group:","data:object_transform:")) for x in v),"LEGACY_READ_RESOURCES")
+    if "read_meshes" in s:
+        v=s["read_meshes"]
+        need("read_resources" in s and type(v) is list and v==sorted(set(v)) and len(v)<=256 and all(type(x) is str and x for x in v),"LEGACY_READ_MESHES")
 
 
 def validate_value(spec, old, new):
@@ -49,13 +56,14 @@ def get_curve(spec):
          "LEGACY_CURVE_EXTERNAL_USER")
     rows = []
     roots = []
+    anchor_count=2 if spec.get("anchor_mode")=="first_two" else 1
     for j, spline in enumerate(c.splines):
         need(spline.type in ("POLY", "NURBS") and not spline.use_cyclic_u and
              not spline.use_bezier_u and not len(spline.bezier_points) and
              len(spline.points) >= 2 and
              (spline.type != "NURBS" or 2 <= spline.order_u <= len(spline.points)),
              "LEGACY_CURVE_SPLINE_UNSUPPORTED")
-        root = tuple(spline.points[0].co[:3])
+        root = tuple(tuple(p.co[:3]) for p in spline.points[:anchor_count])
         roots.append(root)
         for i, point in enumerate(spline.points):
             need(all(math.isfinite(x) for x in point.co) and point.co[3] > 0 and
@@ -65,7 +73,7 @@ def get_curve(spec):
     need(rows, "LEGACY_CURVE_EMPTY")
     editable = indices(spec["indices"], len(rows))
     selected = {rows[i][0] for i in editable}
-    need(all(rows[i][1] != 0 for i in editable), "LEGACY_CURVE_ROOT_PROTECTED")
+    need(all(rows[i][1] >= anchor_count for i in editable), "LEGACY_CURVE_ROOT_PROTECTED")
     # Uniquely identify every editable spline by its immutable first control
     # point. Duplicate roots in *unselected* splines are harmless.
     from collections import Counter
@@ -95,6 +103,24 @@ def curve_record(c):
             "keys": None if not c.shape_keys else [[k.name,k.relative_key.name,[blocks.rna(v) for v in k.data]] for k in c.shape_keys.key_blocks],
             "slots": [x.name if x else None for x in c.materials]}
 
+
+def validate_selector_set(specs):
+    """Separate subscopes on the *same Curve ID* still serialize as a
+    whole Curve reservation. No scope can write another selected anchor.
+    Inspect actual rows, not guessed spline lengths or owner labels.
+    """
+    groups={}
+    for k,s in specs.items():
+        if s["type"]==TYPE:groups.setdefault(s["data"],[]).append((k,s))
+    for entries in groups.values():
+        if len(entries)<2:continue
+        seen=set();anchors=set()
+        for _,s in entries:
+            _,_,rows,editable=get_curve(s)
+            need(seen.isdisjoint(editable),"LEGACY_CURVE_SELECTOR_OVERLAP");seen.update(editable)
+            selected={rows[i][0] for i in editable};n=2 if s.get("anchor_mode")=="first_two" else 1
+            anchors.update(i for i,(j,k) in enumerate(rows) if j in selected and k<n)
+        need(seen.isdisjoint(anchors),"LEGACY_CURVE_SELECTOR_ANCHOR_OVERLAP")
 
 def material_dependencies(spec):
     c, _, _, _ = get_curve(spec)
@@ -140,8 +166,61 @@ def mesh_dependency_state():
     return {"surface":surfaces,"animations":animations,"geometry_nodes":node_groups}
 
 
+def material_reads(curve):
+    _,deps=blocks.graph();ids=set()
+    for mat in curve.materials:
+        if mat is not None:ids.add(mat);ids.update(blocks.closure(mat,deps))
+    out=sorted("block:"+blocks.ident(x) for x in ids)
+    need(len(out)<=256,"LEGACY_READ_RESOURCE_LIMIT")
+    return out
+
+def geometry_reads():
+    import bpy
+    objects=[o for o in bpy.data.objects if o.type=="MESH"]
+    return sorted({o.data.name for o in objects}),sorted("data:object_transform:"+o.name for o in objects)
+
+def with_reads(spec):
+    c,_,_,_=get_curve(spec)
+    meshes,transforms=geometry_reads()
+    result=dict(spec,read_resources=sorted(set(material_reads(c))|set(transforms)),read_meshes=meshes)
+    validate_spec(result);item(result)
+    return result
+
+def prepare_spec(req):
+    """Operator-select existing Curve points; never infer/edit roots/topology."""
+    import bpy
+    from collections import Counter
+    required={"type","data","groups","indices","max_change","max_radius_change"}
+    need(type(req) is dict and set(req) in (required,required|{"anchor_mode"}) and req["type"]==TYPE,"LEGACY_PREPARE_FIELDS")
+    c=bpy.data.curves.get(req["data"]);need(c is not None,"LEGACY_CURVE_UNSUPPORTED")
+    users=sorted(o.name for o in bpy.data.objects if o.data==c)
+    spec=dict(req,users=users)
+    if req["indices"]=="all_unambiguous_nonroots":
+        roots=[];lengths=[];anchor_count=2 if spec.get("anchor_mode")=="first_two" else 1
+        for spline in c.splines:
+            need(spline.type in ("POLY","NURBS") and len(spline.points)>=2,"LEGACY_CURVE_SPLINE_UNSUPPORTED")
+            roots.append(tuple(tuple(p.co[:3]) for p in spline.points[:anchor_count]));lengths.append(len(spline.points))
+        counts=Counter(roots);ids=[];offset=0
+        if lengths and len(set(lengths))==1 and lengths[0]>anchor_count and all(v==1 for v in counts.values()):
+            spec["indices"]={"start":0,"stop":sum(lengths),"stride":lengths[0],"exclude":list(range(anchor_count))}
+        else:
+            for root,n in zip(roots,lengths):
+                if counts[root]==1:ids.extend(range(offset+anchor_count,offset+n))
+                offset+=n
+            need(ids and len(ids)<=100000,"LEGACY_EXPLICIT_SAFE_POINTS_REQUIRED")
+            spec["indices"]=ids
+    need(type(spec["indices"]) in (list,dict),"LEGACY_EXPLICIT_SAFE_POINTS_REQUIRED")
+    validate_spec(spec)
+    return with_reads(spec)
+
 def item(spec):
     c, o, rows, editable = get_curve(spec)
+    if "read_resources" in spec:
+        expected=material_reads(c)
+        if "read_meshes" in spec:
+            meshes,transforms=geometry_reads();need(spec["read_meshes"]==meshes,"LEGACY_READ_MESH_DEPENDENCY_CHANGED")
+            expected=sorted(set(expected)|set(transforms))
+        need(spec["read_resources"]==expected,"LEGACY_READ_DEPENDENCY_CHANGED")
     um, deps = blocks.graph()
     guard = {"curve": mask_spline_rows(curve_record(c), rows, editable),
              "object": [blocks.rna(o), o.name, [list(r) for r in o.matrix_basis], [list(r) for r in o.matrix_world],

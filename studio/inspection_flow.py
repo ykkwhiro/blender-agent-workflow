@@ -73,7 +73,7 @@ def _candidates(q):
                 or not re.fullmatch("[A-Za-z0-9_.:-]{1,125}", current["thread"] or "")
                 or current["thread"] == "inspection" or current["job"] in q.active_rows):
             continue
-        if current["findings"] != []:
+        if current["findings"] != [] or q.board.get("stream_v1", {}).get(current["event"]):
             continue
         try:
             before, update, done = map(datetime.fromisoformat,
@@ -90,9 +90,20 @@ def _installation(q, before, after):
     """A new cohort can only appear in the same CAS as a passing review."""
     from .issue_store import decode
     pending = after["pending"]
+    if after["version"] == 4:
+        from .ledger import receipt
+        from .issue_store import encode
+        changed = [n for n, h in after["heads"].items() if before["heads"].get(n) != h]
+        need(len(changed) == 1, "INSPECTION_LEDGER_HEAD")
+        n = changed[0]
+        pending = dict(issue=n, body=encode(receipt(after, after["heads"][n], q.project), q.project))
     issue = pending["issue"]
     notes = {sha(c["body"].encode()): c["body"] for c in q.issues[issue]["notes"]
              if c["user"]["login"] == q.project.owner}
+    if after["version"] == 4:
+        for b in (before, after):
+            h = b["heads"][issue]
+            notes[h] = encode(receipt(b, h, q.project), q.project)
     prior = decode(notes[before["heads"][issue]], q.project)
     result = decode(notes[after["heads"][issue]], q.project)
     job = result["job"]
@@ -326,11 +337,24 @@ def callback(q,r,cmd,x):
         return commit(q,r,dict(released=True,poll=True))
     need(r["state"]=="running" and r["thread"]==x["thread"],"WRONG_THREAD")
     if cmd=="check":return dict(valid=True,run=False,launch=False,seq=r["seq"])
+    if cmd=="report-finding":
+        from .finding_stream import submit
+        return submit(q,r,x)
+    need(not any(f["state"] == "posting" for f in
+                 q.board.get("stream_v1", {}).get(r["event"], {}).values()), "STREAM_RECONCILE")
     if cmd=="fail":
         r.update(state="held",reason=text(x["reason"]))
         return commit(q,r,dict(released=True,poll=True))
     need(cmd=="finish","INVALID_INSPECTION_ACTION")
     findings=x["findings"]
+    rows = finding_rows(q, r, findings)
+    streamed = q.board.get("stream_v1", {}).get(r["event"], {})
+    rows = [f for f in rows if f["id"] not in streamed]
+    need(len(rows) + len(streamed) <= q.project.workflow["max_findings"], "FINDINGS_LIMIT")
+    r.update(state="publishing" if rows else "complete",findings=rows)
+    return commit(q,r,dict(released=True,poll=True))
+
+def finding_rows(q, r, findings):
     need(type(findings) is list and len(findings)<=q.project.workflow["max_findings"],"FINDINGS_LIMIT")
     rows=[]
     for f in findings:
@@ -347,8 +371,7 @@ def callback(q,r,cmd,x):
         marker="<!-- workflow-finding:"+fid+" -->"
         body="状態：問題発見\n## 問題点\n"+problem+"\n## リファレンス\n"+ref+"\n## 方針\n"+marker
         rows.append(dict(id=fid,title=title,body=body,marker=marker,state="waiting"))
-    r.update(state="publishing" if rows else "complete",findings=rows)
-    return commit(q,r,dict(released=True,poll=True))
+    return rows
 
 def markers(q,f):
     marker=f.get("marker","<!-- workflow-finding:"+f["id"]+" -->")
@@ -385,6 +408,8 @@ def publication_state(q):
             hidden.update(n for n,_ in hits if n not in q.board["heads"])
             if state=="posting":
                 hard_block=hard_block or len(hits)!=1 or any(i.get("title")!=f.get("title") or i.get("body")!=f.get("body") or i.get("user",{}).get("login")!=q.project.owner for _,i in hits)
+    from .finding_stream import pending
+    hidden.update(pending(q))
     # A committed claim never becomes newly hidden; preserve existing head.
     return hidden,{"publishing":sum(r["state"]=="publishing" for r in q.inspections.values()),"waiting":waiting,"posting":posting,"created":created,"unregistered":unregistered,
                    "completed_unregistered":completed_unregistered,"hard_block":hard_block or posting>1,"prefer_claim":bool(q.board.get("outbox_prefer_claim"))}

@@ -84,6 +84,9 @@ class Host:
             started=self.dispatch("start",{"job":key,"thread":actor})
             need(started.get("run") is True,"START_NOT_CONFIRMED")
             job=started["job"];grant=started.get("grant")
+            if job.get("planning"):
+                need(job["job"]==key and job["role"]=="worker" and grant is None and job.get("allow_edit") is False
+                     and job.get("scope")==[] and job.get("branch") is None,"PLANNING_START_NOT_CONFIRMED")
         else:
             grant=continuation["grant"]
             job=job|{"scope":continuation["scope"]}
@@ -135,12 +138,47 @@ class Host:
                 need(type(payload)==dict,"ROLE_OUTPUT")
                 # A worker may request a scope extension, then receives a new
                 # grant only after the trusted dispatcher durably confirms it.
-                if set(payload)=={"extend"}:
+                if row["job"].get("planning"):
+                    need(row["job"]["role"]=="worker" and not row["grant"] and not row["job"]["allow_edit"],"PLANNING_ROLE")
+                    pinned={k:row["job"][k] for k in ("expected_seq","basis","comparison")}
+                    if set(payload)=={"prepare"}:
+                        plan=payload["prepare"]
+                        need(type(plan) is dict and not (set(plan)&(set(callback)|set(pinned))),"ROLE_OUTPUT_IDENTITY")
+                        prepared=self.dispatch("prepare-worker",plan|callback|pinned)
+                        need(prepared.get("job_id")==key and prepared.get("launch") is False and prepared.get("run") is False,
+                             "PLANNING_NOT_CONFIRMED")
+                        if prepared.get("edit_ready") is True:
+                            j=prepared.get("job")
+                            need(isinstance(prepared.get("grant"),str) and bool(prepared["grant"])
+                                 and type(j) is dict and j.get("job")==key and j.get("role")=="worker"
+                                 and not j.get("planning") and j.get("allow_edit") is True
+                                 and bool(j.get("scope")) and j["scope"]==prepared.get("scope")
+                                 and prepared.get("state")=="running","RESERVATION_NOT_CONFIRMED")
+                            # Only discard planning evidence once the reservation
+                            # response itself (not just its transport) is confirmed.
+                            del self.jobs[key];confirmed=True
+                            self.launch({"job":j},row|prepared)
+                        else:
+                            need(prepared.get("poll") is True and prepared.get("released") is True
+                                 and not prepared.get("grant") and prepared.get("state") in ("ready","screened","discovered"),
+                                 "PLANNING_NOT_CONFIRMED")
+                            del self.jobs[key];confirmed=True
+                    else:
+                        need(set(payload)=={"verdict","reason"},"PLANNING_OUTPUT")
+                        done=self.dispatch("finish",payload|callback|pinned)
+                        need(done.get("job_id")==key and done.get("poll") is True and done.get("released") is True
+                             and done.get("run") is False and done.get("launch") is False and not done.get("grant")
+                             and done.get("state") in ("research_wait","held","screened","discovered"),"PLANNING_NOT_CONFIRMED")
+                        del self.jobs[key];confirmed=True
+                elif set(payload)=={"extend"}:
                     need(row["job"]["role"]=="worker","EXTEND_ROLE")
                     try:
                         if row["job"].get("dynamic_plan"):
                             need(type(payload["extend"]) is dict,"DYNAMIC_VERTEX_REQUEST_REQUIRED")
                             request={"vertex_request":payload["extend"]}
+                        elif type(payload["extend"]) is dict:
+                            need(row["job"].get("requested_types") and set(payload["extend"])=={"scope","operation_types"},"EXTEND_OPERATION_TYPES_FIELDS")
+                            request=payload["extend"]
                         else:request={"scope":payload["extend"]}
                         extended=self.dispatch("extend",callback|request)
                     except ValueError as ex:

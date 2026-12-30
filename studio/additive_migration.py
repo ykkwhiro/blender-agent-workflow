@@ -7,6 +7,7 @@ import argparse,re,subprocess,sys,tempfile
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from . import same_ref
 from .api import data,need,sha,jsonfile
 from .dispatch import Queue
 from .durable import migration_config,migration_records,verify_migration_history
@@ -15,8 +16,9 @@ from .project import load
 from .inspection_flow import markers
 from .quality import policy,check_reference
 from adapters.blender_blocks import TYPES
+from adapters.dynamic_vertices import upgraded_policy
 
-BOARD_FIELDS={"version","project","seq","active","heads","pending","basis",
+BOARD_FIELDS={same_ref.FIELD,"basis_review_v1","version","project","seq","active","heads","pending","basis",
               "transition","inspection_events","outbox_prefer_claim","protected","basis_updated_at","durable_runtime_v1","migration_origin_v1"}
 from adapters.legacy_curve_points import TYPE as LEGACY_CURVE_POINT
 NEW_TYPES=TYPES|{"object_transform","color",LEGACY_CURVE_POINT}
@@ -29,7 +31,12 @@ def validate_pair(old,new):
         need(a.get("strategy")==b.get("strategy"),"ADDITIVE_STRATEGY")
         old_resources=a["resources"]
         added=set(b["resources"])-set(old_resources)
-        need(all(b["resources"].get(k)==v for k,v in old_resources.items()),"RESOURCE_CHANGED")
+        for k,v in old_resources.items():
+            w=b["resources"].get(k)
+            if w==v:continue
+            need(v["type"]==LEGACY_CURVE_POINT and "read_resources" not in v and "read_meshes" not in v and type(w) is dict and "read_resources" in w
+                 and w==dict(v,read_resources=w["read_resources"],**({"read_meshes":w["read_meshes"]} if "read_meshes" in w else {})),"RESOURCE_CHANGED")
+            expected["model"]["resources"][k]=w
         need(all(new.scopes.get(k)==v for k,v in old.scopes.items()),"SCOPE_CHANGED")
         fresh=set(new.scopes)-set(old.scopes)
         need(all(set(new.scopes[k]).issubset(added) for k in fresh),"NEW_SCOPE_ONLY")
@@ -53,10 +60,7 @@ def validate_pair(old,new):
         if x is not None:
             need(all(y["meshes"].get(k)==v for k,v in x["meshes"].items()),"DYNAMIC_MESH_CHANGED")
             opts=deepcopy(x);opts["meshes"]=y["meshes"]
-            if not x.get("allow_color") and y.get("allow_color"):
-                opts["allow_color"]=True
-                if "max_color_change" in y:opts["max_color_change"]=y["max_color_change"]
-            need(opts==y,"DYNAMIC_POLICY_CHANGED")
+            need(opts==y or upgraded_policy(opts,y),"DYNAMIC_POLICY_CHANGED")
         expected["model"]["dynamic_v1"]=y
     # Existing guarded geometry mask can be re-pinned on the unchanged basis
     # after source verification; origin, topology and regions never change.
@@ -122,7 +126,9 @@ def checked(project,rev,board,issues):
     need(re.fullmatch("[a-f0-9]{40}",rev or "") and board["version"]==3 and board["project"]==project.identity,"WRONG_STATE")
     need(set(board)<=BOARD_FIELDS,"UNKNOWN_BOARD_FIELDS_DRAIN_REQUIRED")
     need(type(board["seq"]) is int and board["seq"]>=0 and board["active"]=={},"DRAIN_ACTIVE")
-    q=Queue(SimpleNamespace(project=project,snapshot=lambda:(rev,board,issues)))
+    from .basis import ModelBasis
+    q=Queue(SimpleNamespace(project=project,model=ModelBasis(project),snapshot=lambda:(rev,board,issues)))
+    need(not q.pending_promotion,"PROMOTION_RECONCILE_REQUIRED")
     need(not q.missing,"MISSING_RECEIPT")
     # Current authoritative heads only, not historical prior comments. The
     # async controller does not persist positive capture-stop provenance in
@@ -143,9 +149,21 @@ def prepare(old,new,rev,board,issues):
     source=checked(old,rev,board,issues)
     if not old.component:
         need(all(r["state"]!="ready" or not r.get("requested_types") for r in source.rows.values()),"WHOLE_READY_REVALIDATION_REQUIRED")
+    if new.model.get("dynamic_v1",{}).get("local_color_locks") and not old.model.get("dynamic_v1",{}).get("local_color_locks"):
+        meshes=new.model["dynamic_v1"]["meshes"]
+        replan=[]
+        for n,r in source.rows.items():
+            if r.get("state")!="ready":continue
+            request=r.get("dynamic",{}).get("request",{})
+            resources=old.model.get("resources",{})
+            scopes=r.get("scope",[])
+            if request.get("type")=="color" or any(resources[k]["type"]=="color" and resources[k]["data"] in meshes
+                    for scope in scopes for k in old.scopes.get(scope,[]) if k in resources):replan.append(n)
+        need(not replan,"DRAIN_LOCAL_COLOR_REPLAN_REQUIRED "+",".join(sorted(replan,key=int)))
     after=deepcopy(board)
     after.update(project=new.identity,seq=board["seq"]+1,transition=sha(data(["additive-v1",rev,new.identity,board["seq"]]))[:32])
     if "geometry_v1" in new.model:after["protected"]=new.model["geometry_v1"]["protected"]
+    same_ref.bind(old,new,rev,board,after,issues,"additive-v1")
     history_hash=migration_records(board,after)
     target=checked(new,rev,after,issues)
     need(target.rows==source.rows and source.info==target.info and source.inspections==target.inspections
@@ -163,6 +181,8 @@ def prepare(old,new,rev,board,issues):
               outbox=verified_outbox(source),capacity=new.capacity,worker_ids=new.worker_ids,
               total_limit=new.total_limit,ready_backlog=new.ready_backlog,added_resources=added,
               revalidate_ready=revalidate,board_sha256=sha(data(after)),receipts_verified=len(source.rows))
+    upgrades=sorted(k for k,v in old.model.get("resources",{}).items() if v!=new.model.get("resources",{}).get(k)) if old.component else []
+    if upgrades:plan["legacy_read_upgrades"]=upgrades
     return after,plan
 
 def target_probe(project,model,basis,added):
@@ -181,7 +201,7 @@ def target_probe(project,model,basis,added):
 def migrate(old,new,reader,writer=None,*,stopped=False,expected=None):
     if writer is not None:need(stopped and expected,"PAUSE_AND_PIN_REQUIRED")
     snap=reader.snapshot()
-    verify_migration_history(reader,snap)
+    verify_migration_history(reader,snap,audit_legacy=old.workflow)
     after,plan=prepare(old,new,*snap);basis=after["basis"]
     old_q=checked(old,*snap);reader.model.verify_source(reader.api,basis)
     # Every unprocessed inspection retains its original basis and identity.
@@ -199,7 +219,7 @@ def migrate(old,new,reader,writer=None,*,stopped=False,expected=None):
     delta=probe.delta();new_state=delta.run(basis)
     if old_state is not None:need(all(new_state.get(k)==v for k,v in old_state.items()),"EXISTING_SELECTOR_STATE_CHANGED")
     plan["preflight"]=delta.preflight(basis)
-    plan["selector_probe"]=target_probe(new,probe.model,basis,plan["added_resources"])
+    plan["selector_probe"]=target_probe(new,probe.model,basis,plan["added_resources"]+plan.get("legacy_read_upgrades",[]))
     for r in old_q.rows.values():
         if old.component and r["state"]=="ready" and r.get("dynamic") and r.get("basis")==basis:
             probe.dynamic().validate_plan(r["dynamic"],basis)
@@ -211,12 +231,14 @@ def migrate(old,new,reader,writer=None,*,stopped=False,expected=None):
     for e in old_q.inspections.values():
         if e["state"] in {"waiting","publishing"} and e["basis"]!=basis:
             writer.model.verify_source(writer.api,e["basis"])
+    same_ref.preflight(new,after)
     try:
-        writer.commit(snap[0],after)
+        tip=writer.commit(snap[0],after)
         rev,board,issues=writer.snapshot()
         need(rev!=snap[0] and board==after and issues==snap[2],"READBACK_MISMATCH")
         q=checked(new,rev,board,issues)
         need(q.rows==old_q.rows and q.inspections==old_q.inspections,"RECORD_MISMATCH")
+        same_ref.seal(old,new,writer,snap,tip,(rev,board,issues),plan,expected)
         return plan|{"published":True,"receipt_verified":True,"published_ref":rev}
     except Exception as e:raise RuntimeError("UNCERTAIN_PUBLICATION_CHECK_REF_BEFORE_RETRY") from e
 

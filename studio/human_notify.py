@@ -130,10 +130,11 @@ def verified_signals(project, envelope, metrics, queue, now, limits):
         if kind=="milestone":
             # Exact durable independent pass, not worker completion or a claim
             # about a render. The host attests significance and evidence bytes.
+            from .promotion import effective_basis, publishable
+            basis=effective_basis(queue)
             row=queue.rows.get(subject)
-            if not (row and row.get("state")=="reviewed" and row.get("verdict")=="pass"
-                    and row.get("candidate")==queue.basis
-                    and s.get("basis")==queue.basis and event==queue.basis["commit"] and s.get("significant") is True):
+            if not (publishable(queue,row) and basis==metrics["basis"]
+                    and s.get("basis")==basis and event==basis["commit"] and s.get("significant") is True):
                 ignored.append("milestone_not_current_reviewed:"+subject);continue
             receipt=row.get("quality_receipt")
             if project.cfg.get("quality_v1") and (
@@ -143,7 +144,7 @@ def verified_signals(project, envelope, metrics, queue, now, limits):
             if cmp is not None:
                 need(isinstance(cmp,dict) and isinstance(cmp.get("sha256"),str)
                      and SHA.fullmatch(cmp["sha256"]) and cmp.get("verified") is True
-                     and cmp.get("basis")==queue.basis,"MILESTONE_COMPARISON_INVALID")
+                     and cmp.get("basis")==basis,"MILESTONE_COMPARISON_INVALID")
                 comparison={"available":True,"sha256":cmp["sha256"],
                             "reference":bounded(cmp.get("reference"),"COMPARISON_REFERENCE")}
             else:comparison={"available":False,"reason":"no_verified_comparison_artifact"}

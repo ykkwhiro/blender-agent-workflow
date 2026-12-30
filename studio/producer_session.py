@@ -66,7 +66,7 @@ class ProducerSession:
         return project,store,queue,refkey
     def _one(self,action,payload,*,expected=None,confirm_claim=False,precheck=None):
         readonly=action in ("queue","check","durable-status")
-        need(readonly or self.live or action=="repair-created","USE_QUEUE_FOR_READ_ONLY")
+        need(readonly or self.live or action in ("repair-created","migrate-ledger"),"USE_QUEUE_FOR_READ_ONLY")
         project,store,queue,refkey=self._open(readonly)
         if expected is not None:
             need((project.identity,queue.rev,queue.board["seq"],sha(data(queue.board)),sha(data(project.cfg)))==expected,
@@ -96,6 +96,7 @@ class ProducerSession:
         project,store,q,key=self._open(True)
         tip=(project.identity,q.rev,q.board["seq"],sha(data(q.board)),sha(data(project.cfg)))
         if expected is not None:need(tip==expected,"COMPLETION_SNAPSHOT_CHANGED")
+        need(not q.pending_promotion,"PROMOTION_RECONCILE_REQUIRED")
         need(not q.legacy and not q.missing,"COMPLETION_QUEUE_UNCONFIRMED")
         if q.rev:durable.verify_migration_history(store,(q.rev,q.board,q.issues),drained=False)
         if q.rev:self._seen_tips[key]=tip[1:4]

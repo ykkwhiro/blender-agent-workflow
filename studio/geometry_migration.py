@@ -4,6 +4,7 @@ import subprocess
 import sys
 from copy import deepcopy
 
+from . import same_ref
 from .api import data, need, sha
 from .capacity_migration import checked, prepare
 from .issue_store import GitHub
@@ -28,7 +29,7 @@ def validate_pair(old, new):
 
 def migrate(old, new, reader, writer=None, *, expected=None):
     snapshot = reader.snapshot()
-    verify_migration_history(reader,snapshot)
+    verify_migration_history(reader,snapshot,audit_legacy=old.workflow)
     after, plan = prepare(old, new, *snapshot, validator=validate_pair, kind="geometry-v1")
     basis = after["basis"]
     need(basis == new.model["geometry_v1"]["origin"], "ORIGIN_MISMATCH")
@@ -46,12 +47,14 @@ def migrate(old, new, reader, writer=None, *, expected=None):
     need(reader.snapshot() == snapshot, "SOURCE_CHANGED")
     writer.model.verify_source(writer.api, basis)
     # No ref force. A racing writer has the same parent, so only one can succeed.
+    same_ref.preflight(new,after)
     try:
-        writer.commit(snapshot[0], after)
+        tip=writer.commit(snapshot[0], after)
         rev, b, issues = writer.snapshot()
         need(rev != snapshot[0] and b == after, "READBACK_MISMATCH")
         current = checked(new, rev, b, issues)
         need(sha(data(current.rows)) == plan["records_sha256"], "RECORD_MISMATCH")
+        same_ref.seal(old,new,writer,snapshot,tip,(rev,b,issues),plan,expected)
         return dict(plan, published=True, receipt_verified=True, published_ref=rev, preflight=summary)
     except Exception as exc:
         raise RuntimeError("UNCERTAIN_PUBLICATION_CHECK_REF_BEFORE_RETRY") from exc

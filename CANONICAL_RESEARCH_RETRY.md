@@ -36,9 +36,8 @@ reference, body outside that final plan section, and owner non-record notes
 must be unchanged. Ambiguous section structure is not guessed. Older
 receipts without the subject hash require the complete original source hash
 to match. This is not an unconditional reuse of old research or old model
-work. If history cannot be authenticated under the same project identity
-(including history predating an unverified config-identity migration), it
-falls back to the existing screening path. Repeating the AI screen is not
+work. Each historical project identity change requires the same-ref
+configuration proof below. An unproved older boundary cannot authorize reuse. Repeating the AI screen is not
 needed merely because a model basis changed: the historical screen basis is
 checked against the historical board and the new research uses the latest
 current basis.
@@ -60,13 +59,37 @@ historical owner receipt changes inside commit, no confirmed reuse, launch,
 run or grant is returned: POST_CAS_UNCERTAIN requires reconciliation.
 An already-committed invalid retry/claim is blocked by the next snapshot.
 Old V1 cached proof without all three hashes is not a launch authorization;
-explicit retry may reconstruct a V2 proof from actual history. There is no configuration or board-schema migration, no signature
-mechanism, no new ticket and no direct model edits. For an older deployment
+explicit retry may reconstruct a V2 proof from actual history. Retry itself makes no configuration changes or direct model edits. For an older deployment
 that already wrote a bare discovered retry record, the same retry action
 on its current sequence may restore the provable prior screen. Do not
 manually fabricate screen fields or bypass a failed proof.
 
+## Reuse after a same-ref configuration change
+
+The drained v3 additive, capacity, block, dynamic, geometry and hair upgrade
+commands bind a workflow transition to the repository, ref, parent revision,
+source and target config hashes, identities, board and owner receipts. The
+trusted writer checks the registered config rule, pinned plan, publication
+acknowledgement, exact readback and first parent before saving a local
+confirmation. No receipt or authorization field is accepted from a worker.
+Ordinary commits must preserve the marker. Each crossed change needs its own
+confirmation. Older unmarked changes are outside this authorization, even if
+their transition string matches. A whole-model approval that also changes
+configuration ends the previous chain for screening purposes.
+
+Keep the trusted host's private `model.root/same-ref-screen-v1` directory
+with its other local witnesses. It must be owner-only and support hard links.
+The host account and its files are trusted, as for ledger publication.
+A missing, ambiguous or altered confirmation cannot authorize a crossing.
+If publication is uncertain, stop and reconcile the pinned ref and evidence
+before resuming. Never manufacture evidence from the current ref or replay
+a write on timeout. An intact v4 cutover retains v3 screen receipts.
+Existing subject, recurrence, duplicate and assignment checks still apply.
+
 Verification:
+
+    PYTHONPATH=.:tests python -B tests/same_ref_history_test.py
+    PYTHONPATH=.:tests python -B tests/same_ref_screen_test.py
 
     python -B tests/screen_retry_rehearsal_test.py
     python -B tests/screen_retry_cli_test.py

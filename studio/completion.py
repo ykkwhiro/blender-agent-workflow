@@ -130,7 +130,17 @@ def execute(session,action,x):
                 # Issue comments/titles can change without a state-ref CAS.
                 # Re-evaluate exact scheduler and publication input before
                 # making any new reservation. An unexpected role is not claimed.
-                need(data(current.issues)==data(q.issues) and current.status()["next"]==next_
+                same = data(current.issues) == data(q.issues)
+                if q.board["version"] == 4 and not same and not pending and next_:
+                    from .ledger import inputs
+                    n = next_["issue"]
+                    keys = set() if next_["role"] == "inspection" else {n}
+                    if next_["role"] in ("research","screen"):
+                        keys = set(q.info) - q.outbox_hidden
+                    same = (keys <= current.issues.keys() and
+                            data(inputs(current.issues, q.board, q.project, keys)) ==
+                            data(inputs(q.issues, q.board, q.project, keys)))
+                need(same and current.status()["next"]==next_
                      and current.outbox_status==q.outbox_status,"COMPLETION_SCHEDULER_CHANGED")
             tick=step("tick",{},confirm_claim=True,precheck=verify_choice)
             if not tick.get("launch") and not tick.get("quality_pending"):

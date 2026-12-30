@@ -146,6 +146,7 @@ def indexset(spec, size):
     return indices(spec["indices"],size)
 
 def inspect(specs):
+    legacy.validate_selector_set(specs)
     result={}
     for key,spec in specs.items():
         if spec["type"] in blocks.TYPES:
@@ -275,6 +276,8 @@ def main():
     if args["action"]=="legacy_extract":
         need(args["allowed"] and all(args["resources"][k]["type"]==legacy.TYPE for k in args["allowed"]),"LEGACY_CURVE_SCOPE")
         masks={k:indices(args["resources"][k]["indices"]) for k in args["allowed"]}
+        edited_data=[args["resources"][k]["data"] for k in masks]
+        need(len(edited_data)==len(set(edited_data)),"LEGACY_CURVE_SINGLE_SCOPE_PER_PATCH")
         protected=legacy.masked_signature(args["resources"],masks)
         worker=args["worker"]
         need(hashlib.sha256(Path(worker).read_bytes()).hexdigest()==args["worker_sha256"],"WORKER_HASH")
@@ -285,7 +288,12 @@ def main():
         patch=[]
         for k,old in result.items():
             now=edited[k]
-            if k not in masks:need(now==old,"LEGACY_CURVE_OUTSIDE_SCOPE_CHANGE");continue
+            if k not in masks:
+                # Another disjoint selector on the same Curve has a changed
+                # guard because it protects the edited points. Its own values
+                # remain exact, and the full masked signature above is strict.
+                spec=args["resources"][k]
+                need((now["values"]==old["values"] if spec["type"]==legacy.TYPE and spec["data"] in edited_data else now==old),"LEGACY_CURVE_OUTSIDE_SCOPE_CHANGE");continue
             need(now["guard"]==old["guard"],"LEGACY_CURVE_DEPENDENCY_CHANGED")
             for i,v in old["values"].items():
                 q=now["values"][i]

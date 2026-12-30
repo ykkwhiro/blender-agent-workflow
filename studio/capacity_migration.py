@@ -6,6 +6,7 @@ import sys
 from copy import deepcopy
 from types import SimpleNamespace
 
+from . import same_ref
 from .api import data, need, sha
 from .dispatch import Queue
 from .durable import migration_config,migration_records,verify_migration_history
@@ -35,7 +36,9 @@ def checked(project, rev, board, issues):
          and board["project"] == project.identity, "WRONG_STATE")
     need(type(board["seq"]) is int and board["seq"] >= 0, "BAD_SEQ")
     need(board["active"] == {}, "DRAIN_ACTIVE")
-    queue = Queue(SimpleNamespace(project=project, snapshot=lambda: (rev,board,issues)))
+    from .basis import ModelBasis
+    queue = Queue(SimpleNamespace(project=project,model=ModelBasis(project), snapshot=lambda: (rev,board,issues)))
+    need(not queue.pending_promotion,"PROMOTION_RECONCILE_REQUIRED")
     need(not queue.missing, "MISSING_RECEIPT")
     need(not queue.active_rows and not any(r["state"]=="publishing" for r in queue.inspections.values()),"DRAIN_INSPECTIONS")
     need(not queue.reserved and all(r["state"] not in ("assigned","running","review_wait")
@@ -57,6 +60,7 @@ def prepare(old, new, rev, board, issues, *, validator=validate_pair, kind="capa
     after = deepcopy(board)
     after.update(project=new.identity, seq=board["seq"]+1,
                  transition=sha(data([kind,rev,new.identity,board["seq"]]))[:32])
+    same_ref.bind(old,new,rev,board,after,issues,kind)
     history_hash=migration_records(board,after)
     target = checked(new,rev,after,issues)
     need(target.rows == before.rows and target.reserved == before.reserved, "LOST_RECORDS")
@@ -78,7 +82,7 @@ def migrate(old,new,reader,writer=None,*,stopped=False,expected=None):
     if writer is not None:
         need(stopped and expected, "PAUSE_AND_PIN_REQUIRED")
     snapshot=reader.snapshot()
-    verify_migration_history(reader,snapshot)
+    verify_migration_history(reader,snapshot,audit_legacy=old.workflow)
     after, plan=prepare(old,new,*snapshot)
     if writer is not None:
         need(plan["plan_sha256"] == expected, "STALE_PLAN")
@@ -92,12 +96,14 @@ def migrate(old,new,reader,writer=None,*,stopped=False,expected=None):
     writer.model.verify_source(writer.api,after["basis"])
     # Existing GitHub.commit sets the expected tip as sole parent and force=false.
     # Once commit is attempted, loss of the response is never a safe retry signal.
+    same_ref.preflight(new,after)
     try:
-        writer.commit(snapshot[0],after)
+        tip=writer.commit(snapshot[0],after)
         rev,b,issues=writer.snapshot()
         need(rev != snapshot[0] and b==after, "READBACK_MISMATCH")
         verified=checked(new,rev,b,issues)
         need(sha(data(verified.rows))==plan["records_sha256"], "RECORD_MISMATCH")
+        same_ref.seal(old,new,writer,snapshot,tip,(rev,b,issues),plan,expected)
         return dict(plan,published=True,receipt_verified=True,published_ref=rev)
     except Exception as exc:
         raise RuntimeError("UNCERTAIN_PUBLICATION_CHECK_REF_BEFORE_RETRY") from exc

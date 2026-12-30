@@ -79,6 +79,11 @@ def validate(q):
                     if h in target_receipts:
                         need(h not in receipt_bodies,"DURABLE_CALLBACK_RECEIPT_DUPLICATE")
                         receipt_bodies[h]=body
+        if q.board["version"] == 4:
+            from .ledger import receipt as ledger_receipt
+            from .issue_store import encode
+            for h in target_receipts & q.board["ledger"]["events"].keys():
+                receipt_bodies[h] = encode(ledger_receipt(q.board, h, q.project), q.project)
         # A committed but missing owner comment remains visibly unverified.
         pending=q.board.get("pending")
         if pending and q.missing:
@@ -170,7 +175,7 @@ def project_check(q,x):
          "DURABLE_PROJECT")
 
 def guard(q,cmd,x):
-    if cmd not in ("start","check","extend","finish","fail","resume","release"):return
+    if cmd not in ("report-finding","start","check","extend","prepare-worker","finish","fail","resume","release"):return
     if getattr(q,"_durable_internal",False):return
     cfg=endpoints(q.project);actor=x.get("thread");record=row_for_job(q,x.get("job"))
     active=q.active_rows.get(x.get("job"))
@@ -201,7 +206,7 @@ def start(q,x):
     need(set(x)=={"project","job","actor","claim_seq","claim_receipt"}, "DURABLE_START_FIELDS")
     e=endpoints(q.project).get(x["actor"]);a=q.active_rows.get(x["job"])
     need(e and e["enabled"] and e["thread"] is not None, "DURABLE_ENDPOINT_UNCONNECTED")
-    need(a and a["state"]=="assigned" and a["role"]==e["role"] and not a.get("quality_pending"),
+    need(a and a["state"]=="assigned" and a["role"]==e["role"] and not a.get("quality_pending") and not a.get("planning"),
          "DURABLE_JOB_NOT_ASSIGNABLE")
     need(x["claim_seq"]==a["seq"] and x["claim_receipt"]==receipt(q,a), "DURABLE_STALE_CLAIM")
     prior=records(q).get(x["actor"])
@@ -310,11 +315,14 @@ def callback(q,x):
     need(set(x)=={"project","actor","job","attempt","endpoint","start_receipt","turn","provider_receipt",
                   "operation","payload"}, "DURABLE_CALLBACK_FIELDS")
     row=match(q,x);obs=row.get("observation") or {};op=x["operation"];payload=x["payload"]
-    need(op in ("check","extend","finish","fail") and type(payload) is dict and
+    need(op in ("check","extend","finish","fail","report-finding") and type(payload) is dict and
          not ({"job","thread"} & set(payload)), "DURABLE_CALLBACK_FIELDS")
     need(obs.get("receipt")==x["provider_receipt"] and obs.get("turn")==x["turn"],
          "DURABLE_WRONG_TURN")
-    if op in ("check","extend"):
+    if op=="report-finding":
+        need(row["role"]=="inspection" and row["state"]=="active", "STREAM_ACTIVE_INSPECTION")
+        observed_time(obs["observed_at"])
+    elif op in ("check","extend"):
         need(row["state"] in ("active","delivered"), "DURABLE_NOT_EXECUTING")
         observed_time(obs["observed_at"])
     elif op=="finish":
@@ -328,6 +336,7 @@ def callback(q,x):
 
 def status(q):
     cfg=endpoints(q.project);rows=records(q)
+    pending = getattr(q,"pending_promotion",None)
     actual={k:0 for k in q.project.roles};assigned={k:0 for k in q.project.roles}
     native={k:0 for k in q.project.roles};views=[];states={};inventory=[]
     live_jobs={r["job"]:r for r in rows.values() if r["state"]!="callback"}
@@ -338,7 +347,7 @@ def status(q):
         r=rows.get(actor)
         if not r:s="idle" if e["enabled"] and e["thread"] is not None else "unconnected"
         elif r["state"]=="callback":
-            s="callback_unverified" if q.missing else "callback_verified"
+            s="callback_unverified" if q.missing or (pending and pending["receipt"]==r["callback"]["receipt"]) else "callback_verified"
         else:
             s=r["state"]
             if s=="active" and observed_time(r["observation"]["observed_at"],False)>FRESH_SECONDS:s="stale"
@@ -356,7 +365,7 @@ def status(q):
         if native_busy and s in ("idle","callback_verified"):s="native_busy"
         states[s]=states.get(s,0)+1
         views.append(dict(actor=actor,role=e["role"],endpoint=e["thread"],state=s,
-                          available=(not q.missing and s in ("idle","callback_verified") and e["enabled"] and e["thread"] is not None),
+                          available=(not pending and not q.missing and s in ("idle","callback_verified") and e["enabled"] and e["thread"] is not None),
                           **({"job":r["job"],"attempt":r["attempt"],"start_receipt":r["start_receipt"],
                               "observation":r.get("observation"),"callback":r.get("callback")} if r else {})))
     # Only host-attested fresh active turns count as observed. Native actor
@@ -369,6 +378,7 @@ def status(q):
             "durable_actual_running_workers":actual.get("worker",0),
             "actual_running_lower_bound":sum(actual.values()),"coverage":"host_attested_durable_only",
             "monitor_runtime":{"project":q.project.identity,"coverage":"partial","observed_at":stamp(),"actors":inventory},
+            **({"reconcile":True,"promotion_unconfirmed":True} if pending else {}),
             "endpoint_states":states,"endpoints":views,"pending_receipt":bool(q.missing),"history_unverified":bool(q.missing),
             "launch":False,"run":False}
 
@@ -430,6 +440,11 @@ def _historical_record(board,actor,job,role,issues,project,issue=None,evidence=N
     from .issue_store import decode
     issue=issue or board["active"][job]["issue"]
     h=board["heads"][issue]
+    if board["version"] == 4:
+        from .ledger import receipt as ledger_receipt
+        original = ledger_receipt(board, h, project)
+        need(original["issue"] == issue, "LEDGER_HISTORY_SUBJECT")
+        return original
     notes=[c for c in issues[issue]["notes"]
            if c.get("user",{}).get("login")==project.owner and sha(c["body"].encode())==h]
     need(len(notes)==1,"DURABLE_HISTORY_RECEIPT")
@@ -460,7 +475,7 @@ def evidence_current(receipts,index):
 
 def _proof_version():
     return sha(b"".join((Path(__file__).parent/f).read_bytes()
-                         for f in ("durable.py","project.py","issue_store.py","api.py","producer_session.py",
+                         for f in ("same_ref.py","ledger.py","promotion.py","durable.py","project.py","issue_store.py","api.py","producer_session.py",
                                    "history_cache.py","dispatch.py","inspection_flow.py","control.py")))
 _PROOF_VERSION=_proof_version()
 
@@ -469,7 +484,7 @@ def history_key(project):
             sha(data(project.cfg.get("durable_endpoints_v1",{}))),sha(data(origins(project))))
 
 
-def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=None, _origin_seen=None, _source_ref=None):
+def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=None, _origin_seen=None, _source_ref=None, audit_legacy=False):
     """Prove terminal runtime from the pinned first-parent CAS lineage.
 
     Provider evidence itself remains a trusted host attestation. Historical
@@ -481,6 +496,12 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
     # removing the last runtime record must not disable its proof.
     if drained:migration_records(board,board)
     p=reader.project
+    from . import same_ref
+    if _source_ref is None:
+        same_ref.current(p,tip,board,issues)
+    # A normal v3 cache authenticates durable endpoints only. It cannot
+    # establish completeness of native historical heads at a v4 cutover.
+    audit_legacy = audit_legacy or board["version"] == 4
     from .history_cache import Anchor,ProofCache
     cache=getattr(reader,"_proof_cache",None)
     # Only a real process-local cache object is accepted; no request fields or
@@ -491,11 +512,11 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
     # Same-repository/ref continuity survives a config change; it disables
     # shortcutting but does not authorize a ref fork that loses the anchor.
     known=known if known and known.key[:2]==key[:2] else None
-    anchor=known if known and known.key==key else None
+    anchor=known if known and known.key==key and not (audit_legacy and board["version"]!=4) else None
     anchor_seen=False;anchor_mismatch=False
     child=None;expected=tip;seq=board["seq"];visited=[];mode="full";root=None
     receipt_evidence=set();origin_refs=set();origin_ref_reads=0;source_history_reads=0
-    current_index=receipt_evidence_index(issues,p.owner) if cache else None
+    current_index=receipt_evidence_index(issues,p.owner) if cache or audit_legacy else None
     def check_source_refs(refs):
         nonlocal origin_ref_reads
         for ref,source in refs:
@@ -514,11 +535,20 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
                 "history_reads":2*len(visited)+source_history_reads,"origin_ref_reads":origin_ref_reads}
     for rev,cur,parent in reader.state_history(tip):
         need(rev==expected and cur["seq"]==seq,"DURABLE_HISTORY_CHAIN")
+        if audit_legacy and cur["version"] != 4:
+            # Every native or durable head must still have one exact owner
+            # receipt. A pending body or later head cannot fill the gap.
+            from .ledger import verify_legacy_step
+            verify_legacy_step(p, cur, child, current_index, receipt_evidence)
         visited.append((rev,sha(data(cur))))
         if child is None:
             need(data(cur)==data(board),"DURABLE_HISTORY_TIP")
             if expected_parent is not None:need(parent==expected_parent,"DURABLE_POST_CAS_PARENT")
         else:
+            same_ref.edge(p,rev,cur,visited[-2][0],child)
+            if 4 in (child["version"], cur["version"]):
+                from .ledger import edge
+                edge(p, rev, cur, child, issues)
             need(cur.get("migration_origin_v1")==child.get("migration_origin_v1"),"MIGRATION_ORIGIN_CHANGED")
             old=cur.get("durable_runtime_v1",{});new=child.get("durable_runtime_v1",{})
             need(set(old)<=set(new),"DURABLE_HISTORY_DELETED")
@@ -589,6 +619,7 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
                 receipt_evidence.update(anchor.receipts);origin_refs.update(anchor.origins)
                 mode="anchored";return finish(anchor.root,anchor.chain_sha,True)
         if parent is None:
+            need(cur["version"] != 4, "LEDGER_UNANCHORED")
             need(not known or anchor_seen,"DURABLE_HISTORY_ANCHOR_FORK")
             need(not anchor_mismatch,"DURABLE_HISTORY_ANCHOR_CONTENT")
             embedded=cur.get("migration_origin_v1");legacy=origins(p).get(rev)
@@ -624,7 +655,7 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
                     need(len(notes)==1,"MIGRATION_ORIGIN_DRAIN_RECEIPT")
                     receipt_evidence.add(owner_receipt_key(issue,notes[0]))
                 prior=verify_migration_history(reader,(source,source_board,issues),drained=True,
-                         _origin_seen=seen,_source_ref=source_ref)
+                         _origin_seen=seen,_source_ref=source_ref,audit_legacy=audit_legacy)
                 receipt_evidence.update(prior["receipts"]);origin_refs.update(prior["origins"])
                 source_history_reads+=prior["history_reads"];origin_ref_reads+=prior["origin_ref_reads"]
                 origin_refs.add((source_ref,source))

@@ -145,3 +145,26 @@ conflicting or multiple uncertain posting receipts require repair and
 suppress new claims. An unposted formal discovery comment continues to
 use the existing pending-receipt safety stop. The monitor never creates
 or reposts an Issue.
+
+### Measuring dispatch
+
+The ordinary monitor CLI adds `metrics.flow`. Each role reports its configured
+limit, occupied claims, observed running count and actual running count. A
+partial inventory cannot establish an actual count. Research headroom uses
+the scheduler's exact ready-plus-inflight formula. A zero headroom can
+coincide with other constraints. Counts and adjacent receipt intervals
+cover the preceding hour of available ticket history, omitting invalid
+histories and excluding standalone inspection events. Percentiles use
+nearest rank. A queue start is a record, not proof of a provider process.
+The observed start interval uses only current matching job/role/thread
+observations with a start timestamp. Null means no sample. These measures
+are diagnostic and do not create or release grants.
+
+### Direct worker timing
+
+A worker claim may start a read-only planning turn. It occupies one worker
+slot. Its reservation starts only at the confirmed `worker_prepared` event.
+The flow report separates `worker_prepared`, `worker_research`,
+`planning_wait` and `planning_hold`. The `planning_to_decision` distribution
+uses consecutive start and decision records for the same planning job.
+`whole_claims` counts whole-model reservations, excluding grantless planning.

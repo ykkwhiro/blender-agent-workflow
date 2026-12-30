@@ -3,7 +3,7 @@ import sys,json,hashlib,math,os,tempfile
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import bpy,numpy as np
-from adapters import blender_delta_runner as typed,blender_blocks as blocks
+from adapters import blender_delta_runner as typed,blender_blocks as blocks,dynamic_vertices as dynamic
 from adapters.mesh_text_runner import array,fingerprint
 from studio.api import data,sha,need,digest,jsonfile
 
@@ -122,13 +122,34 @@ def plan(req,policy,basis):
     transforms=[[o.name,[list(r) for r in o.matrix_world]] for o in bpy.data.objects if o.data==m]
     key_meta=[(k.name,k.relative_key.name,k.value,k.slider_min,k.slider_max,k.mute,k.vertex_group) for k in typed.shape_chain(m)]
     payload=[topology,[fingerprint(x[halo]) for x in xyz],attrs,weights,transforms,key_meta]
+    # CORNER channel dependencies extend through every face incident to the
+    # geometric halo. A polygon can contain non-edge-neighbour vertices;
+    # reserve those actual vertex IDs too, without recursively flooding the mesh.
+    extra={}
+    if dynamic.local_color(policy,req):
+        lock_halo=sorted(set(halo)|{m.loops[i].vertex_index for i in corners}|set(edges[np.isin(edges,halo).any(1)].ravel().tolist()))
+        need(len(lock_halo)<=policy["max_halo"],"DYNAMIC_LOCK_HALO_LIMIT")
+        um,depgraph=blocks.graph();ids=set()
+        actual_materials,actual_bindings=blocks.mesh_material_state(m,bindings=True)
+        for mat in actual_materials:
+            ids.add(mat);ids.update(blocks.closure(mat,depgraph))
+        dependencies=sorted((blocks.ident(x),blocks.semantic(x)) for x in ids)
+        # The set of materials alone is insufficient: an OBJECT override can
+        # switch between IDs already used by another user/slot. Preserve actual
+        # user/slot binding plus the incident face's assignment.
+        bindings=[*actual_bindings,[(i,m.polygons[i].material_index) for i in face]]
+        read_resources=sorted({"block:"+name for name,_ in dependencies}|{"dependency:uv:"+m.name}|
+                              {"data:object_transform:"+name for name in s["users"]})
+        need(len(read_resources)<=256,"DYNAMIC_READ_RESOURCE_LIMIT")
+        payload += [lock_halo,dependencies,bindings,read_resources]
+        extra=dict(lock_halo=lock_halo,read_resources=read_resources)
     if bpy.data.armatures or bpy.data.actions:
         from adapters import rig_protection
         need(req["type"]=="mesh_vertex","RIG_TYPED_VERTEX_ONLY")
         payload += [rig_protection.signature(blocks.graph()[0]),blocks.external_guard()]
     if bpy.data.texts:payload.append(blocks.text_signature())
     dep=sha(data(payload))
-    return dict(version=1,basis=basis,request=req,topology=topology,halo=halo,dependency=dep,clearance_mm=clearance),spec,get,m
+    return dict(version=2 if extra else 1,basis=basis,request=req,topology=topology,halo=halo,dependency=dep,clearance_mm=clearance,**extra),spec,get,m
 def operations(p,desired,spec,get,policy):
     need(type(desired) is list and desired and len(desired)<=len(p["request"]["indices"]),"DYNAMIC_OPERATIONS")
     seen=set();out=[]
@@ -212,7 +233,7 @@ def main(x):
     if x["action"]=="prepare":result=current
     else:
         p=x["plan"]
-        need(current["topology"]==p["topology"] and current["halo"]==p["halo"] and current["dependency"]==p["dependency"],"DYNAMIC_REBASE_CONFLICT")
+        need(all(current.get(k)==p.get(k) for k in ("version","topology","halo","dependency","lock_halo","read_resources")),"DYNAMIC_REBASE_CONFLICT")
         if x["action"]=="proposal":result=dict(version=2,base=p["basis"],plan=p,operations=operations(p,x["desired"],spec,get,x["policy"]))
         else:
             patch=x["patch"];ops=patch["operations"]

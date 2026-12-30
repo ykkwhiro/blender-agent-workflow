@@ -57,6 +57,9 @@ class Project:
              and v and all(isinstance(g, str) and g for g in v) for k, v in s.items()), "CONFIG_SCOPE")
         from .durable import endpoints,origins
         endpoints(self);origins(self)
+        need(type(cfg.get("direct_worker_v1",False)) is bool and (not cfg.get("direct_worker_v1") or self.workflow),"DIRECT_WORKER_CONFIG")
+        if cfg.get("direct_worker_v1"):
+            need(not any(e["role"]=="worker" and e["enabled"] for e in endpoints(self).values()),"DIRECT_WORKER_DURABLE_CONTINUATION_NOT_CONNECTED")
         m = cfg["model"]
         need(Path(m["root"]).is_absolute(), "CONFIG_MODEL_ROOT")
         for field in ("seed_file", "candidate_directory"):
@@ -122,7 +125,7 @@ class Project:
         # Capacity tuning does not rewrite history; incompatible project/lock/model policies do.
         # Absolute local directory can differ on a metadata-only research runner.
         policy = {k: v for k, v in self.cfg.items() if k not in
-                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "durable_endpoints_v1", "migration_origins_v1"}}
+                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "durable_endpoints_v1", "migration_origins_v1", "direct_worker_v1"}}
         policy["model"] = {k: v for k, v in self.model.items() if k != "root"}
         return sha(data(policy))
 
@@ -138,6 +141,23 @@ class Project:
         need(type(value) is list and value and all(type(k) is str and k in self.scopes for k in value), "SCOPE")
         return sorted(set(value))
 
+
+def prepared_migration_config(source,cfg):
+    """Read-only config preparers may change project identity, not actors.
+    Existing publication verifies this same endpoint-only identity rebinding
+    through durable.migration_config; no state/history or credentials copied
+    out of the supplied private config.
+    """
+    from .durable import migration_config
+    out=deepcopy(cfg);old=source.cfg.get("durable_endpoints_v1")
+    need(out.get("durable_endpoints_v1")==old,"DURABLE_MIGRATION_ENDPOINT_CHANGED")
+    if old is not None:
+        bare=deepcopy(out);bare.pop("durable_endpoints_v1")
+        identity=Project(bare).identity
+        out["durable_endpoints_v1"]={actor:dict(e,project=identity) for actor,e in old.items()}
+    target=Project(out)
+    migration_config(source,target,deepcopy(out))
+    return target.cfg
 
 def load(path=DEFAULT_PATH):
     return Project(jsonfile(Path(path)))

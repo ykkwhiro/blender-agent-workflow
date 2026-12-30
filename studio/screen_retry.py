@@ -45,6 +45,26 @@ def canonical(q,n,row):
     return other.get("state")!="duplicate" and (q.info[k]["blocked"]=="closed" or other.get("state")=="reviewed")
 
 
+def ledger_bodies(q, n):
+    if q.board["version"] != 4:
+        return
+    from .issue_store import encode
+    from .ledger import receipt
+    ledger = q.board["ledger"]
+    for h, event in ledger["events"].items():
+        if event["ticket"]["issue"] == n and event["attempt"]["seq"] > ledger["origin"]["seq"]:
+            yield h, encode(receipt(q.board, h, q.project), q.project)
+
+
+def confirmed_edge(q, board, n, h, body):
+    if board["version"] == 3:
+        return board.get("pending") == {"issue":n, "body":body}
+    from .ledger import receipt
+    r = receipt(board, h, q.project)
+    return (r["issue"] == n and r["seq"] == board["seq"]
+            and board["heads"][n] == h and board["pending"] is None)
+
+
 def cached_valid(q,n,row):
     """Recheck every pinned owner receipt in the already-fetched Issue snapshot.
 
@@ -63,7 +83,7 @@ def cached_valid(q,n,row):
         need(len(set(refs))==3 and all(type(v) is int and v>=0 or isinstance(v,str) and re.fullmatch(r"[a-f0-9]{40}",v) for v in refs),"SCREEN_RETRY_CACHED_REFS")
         keys=[p[k] for k in ("receipt_sha256","start_receipt_sha256","assigned_receipt_sha256")]
         need(len(set(keys))==3 and all(isinstance(k,str) and SHA.fullmatch(k) for k in keys),"SCREEN_RETRY_CACHED_HASH")
-        found={}
+        found={h:decode(body,q.project) for h,body in ledger_bodies(q,n) if h in keys}
         for note in q.issues[n]["notes"]:
             if (note.get("user") or {}).get("login")!=q.project.owner:continue
             body=note["body"];h=sha(body.encode())
@@ -138,11 +158,15 @@ def recover(q,n,current):
     unparsable historical evidence conservatively returns no reuse. No remote
     writes, no inference from a matching owner comment alone.
     """
-    if not q.project.workflow or current.get("state")=="duplicate" or q.missing:return None
+    if (not q.project.workflow or q.missing or q.rows.get(n)!=current
+            or current.get("state")=="duplicate" or current.get("match")=="duplicate"):return None
     notes={}
     try:
+        notes.update(ledger_bodies(q,n))
         for c in q.issues[n]["notes"]:
             body=c["body"]
+            if q.board["version"] == 4 and body.startswith(q.project.record_marker+"\nWorkflow display v4 "):
+                continue
             if (c.get("user") or {}).get("login")!=q.project.owner or not body.startswith(q.project.record_marker):continue
             h=sha(body.encode())
             need(h not in notes,"SCREEN_RETRY_DUPLICATE_RECEIPT")
@@ -151,14 +175,25 @@ def recover(q,n,current):
         decoded={h:decode(body,q.project) for h,body in notes.items()}
         if not any(row.get("role")=="screen" and row.get("event")=="finish" for row in decoded.values()):
             return None
+        from . import same_ref
+        same_ref.current(q.project,q.rev,q.board,q.issues)
         expected=q.rev;seq=q.board["seq"];stage="find"
+        child=None;child_rev=None
         finish=None;finish_ref=None;finish_hash=None;running=None;running_ref=None;running_hash=None;transitions=set()
         for rev,board,parent in q.store.state_history(q.rev):
-            need(rev==expected and isinstance(board,dict) and board.get("version")==3
-                 and board.get("project")==q.project.identity and board.get("seq")==seq
+            need(rev==expected and isinstance(board,dict) and board.get("version") in (3,4)
+                 and type(board.get("seq")) is int and board["seq"]==seq
                  and isinstance(board.get("heads"),dict) and isinstance(board.get("active"),dict),
                  "SCREEN_RETRY_HISTORY")
-            if rev==q.rev:need(board==q.board,"SCREEN_RETRY_HISTORY_TIP")
+            if child is None:
+                need(board==q.board and board["project"]==q.project.identity,"SCREEN_RETRY_HISTORY_TIP")
+            else:
+                same_ref.edge(q.project,rev,board,child_rev,child,screen=True)
+                if child["heads"].get(n)!=board["heads"].get(n):
+                    newer=child["heads"][n]
+                    need(decoded[newer]["seq"]==child["seq"] and
+                         confirmed_edge(q,child,n,newer,notes[newer]),"SCREEN_RETRY_REWOUND_HEAD")
+            child,child_rev=board,rev
             t=board.get("transition")
             if t is not None:
                 need(isinstance(t,str) and re.fullmatch(r"[a-f0-9]{32}",t) and t not in transitions,"SCREEN_RETRY_HISTORY_TRANSITION")
@@ -168,6 +203,7 @@ def recover(q,n,current):
             need(h in notes,"SCREEN_RETRY_HISTORY_RECEIPT")
             row=decoded[h]
             need(row.get("issue")==n and type(row.get("seq")) is int and row["seq"]<=seq,"SCREEN_RETRY_HISTORY_RECORD")
+            need(row.get("state")!="duplicate" and row.get("match")!="duplicate","SCREEN_RETRY_DUPLICATE")
             if stage=="find":
                 if row.get("role")=="screen" and row.get("event")=="finish":
                     # A latest duplicate/uncertain screen is not a canonical
@@ -175,7 +211,7 @@ def recover(q,n,current):
                     need(row.get("state")=="screened" and canonical(q,n,row),"SCREEN_RETRY_NOT_CANONICAL")
                     if row["seq"]==seq:
                         _screen_finish(q,n,row,board)
-                        need(board.get("pending")=={"issue":n,"body":notes[h]},"SCREEN_RETRY_FINISH_EDGE")
+                        need(confirmed_edge(q,board,n,h,notes[h]),"SCREEN_RETRY_FINISH_EDGE")
                         finish=row;finish_ref=rev;finish_hash=h;stage="running"
                 elif row.get("role")=="screen":
                     # An intervening new/failed screen supersedes the old proof.
@@ -189,7 +225,7 @@ def recover(q,n,current):
                 if running is None:running=row
                 need(row==running,"SCREEN_RETRY_RUNNING_CHANGED")
                 if row["seq"]==seq:
-                    need(board.get("pending")=={"issue":n,"body":notes[h]},"SCREEN_RETRY_START_EDGE")
+                    need(confirmed_edge(q,board,n,h,notes[h]),"SCREEN_RETRY_START_EDGE")
                     running_ref=rev;running_hash=h;stage="assigned"
             else:
                 need(row.get("role")=="screen" and row.get("event") in ("claim","resume")
@@ -198,6 +234,10 @@ def recover(q,n,current):
                      and running==dict(row,state="running",thread=running["thread"],event="start",
                                        seq=running["seq"],at=running["at"]),
                      "SCREEN_RETRY_ASSIGNED_PROOF")
+                if row["seq"]!=seq:
+                    expected=parent;seq-=1
+                    continue
+                need(confirmed_edge(q,board,n,h,notes[h]),"SCREEN_RETRY_ASSIGN_EDGE")
                 source=q.info[n]["source"]
                 original_subject=finish.get("screen_subject_sha256")
                 latest_subject=subject_hash(q.issues[n],q.project)

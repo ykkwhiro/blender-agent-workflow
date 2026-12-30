@@ -75,6 +75,12 @@ the declared adapter/IDs, not visual quality or the feasibility of every
 possible local dynamic edit. Normal protection checks and independent review
 remain required.
 
+For workflow boards, publication also preserves prior canonical screening
+through [same-ref confirmation](CANONICAL_RESEARCH_RETRY.md#reuse-after-a-same-ref-configuration-change).
+The authorized writer checks local storage before CAS. Keep the owner-only
+evidence directory on the trusted dispatcher host. A plan or a ref update
+alone cannot authorize reusing historical screening across identities.
+
 Regression:
 
     python tests/additive_migration_test.py

@@ -89,6 +89,8 @@ def configure():
     old, basis, regions, output = map(Path, sys.argv[sys.argv.index('--')+1:])
     cfg, origin, masks = map(jsonfile, [old, basis, regions])
     need(digest(bpy.data.filepath) == origin['model_sha256'], 'ORIGIN_SHA')
+    from studio.project import Project,prepared_migration_config
+    source=Project(cfg) if 'durable_endpoints_v1' in cfg else None
     specs = cfg['model']['resources']
     for scope, spec in masks.items():
         key = scope + ':xyz'
@@ -98,8 +100,7 @@ def configure():
     sig = signature(specs)
     cfg['model']['geometry_v1'] = dict(origin=origin, protected=fingerprint(sig),
                                        topology=sig['topo'], regions=sorted(masks))
-    from studio.project import Project
-    Project(cfg)
+    cfg=prepared_migration_config(source,cfg) if source is not None else Project(cfg).cfg
     need(not output.exists(), 'OUTPUT_EXISTS')
     verify(specs, cfg['model']['geometry_v1'])
     with output.open('xb') as f:

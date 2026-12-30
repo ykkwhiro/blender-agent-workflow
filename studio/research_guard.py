@@ -40,15 +40,19 @@ def presented(q,n,comp):
     return list(dict.fromkeys(k for k in related+candidates if k in q.info and k!=n and k not in q.outbox_hidden))
 
 
-def snapshot(q,n,cohort,comp):
+def snapshot(q,n,cohort,comp,*,execution=False):
     """Hash full source and meaningful dependent records, not transient job IDs."""
     states={number(q.project,c["id"]):c["state"] for c in comp["candidates"]}
     rows={}
     edges={}
+    # Execution retains a missing numeric reference as an absent watched
+    # node. It cannot act as a bridge connecting otherwise unrelated plans.
+    known=None if execution else visible(q)
     for k,d in q.info.items():
         if k in q.outbox_hidden:continue
         row=q.rows.get(k,{})
-        links=extract(q.project,*issue_inputs(q,k),known=visible(q))
+        if execution and k==n:row={}
+        links=extract(q.project,*issue_inputs(q,k),known=known)
         semantic={a:row[a] for a in SEMANTIC if a in row}
         # The subject's claim/start record is expected to change. Its
         # original screen result and source are bound separately below.
@@ -60,7 +64,7 @@ def snapshot(q,n,cohort,comp):
         prose=[semantic[k] for k in ("related","plan","prior_plan","reason","retry_reason","evidence","result") if k in semantic]
         screen=semantic.get("screening")
         if isinstance(screen,dict):prose.append(screen.get("reason",""))
-        links.update(extract(q.project,*prose,known=visible(q)))
+        links.update(extract(q.project,*prose,known=known))
         target=number(q.project,row.get("related"))
         if row.get("related") is not None and target is None:
             raise ValueError("UNVERIFIED_RELATED_TICKET")
@@ -85,12 +89,20 @@ def closure(roots,edges):
     graph={}
     for k,links in edges.items():
         for v in links:
-            graph.setdefault(k,set()).add(v);graph.setdefault(v,set()).add(k)
+            graph.setdefault(k,set()).add(v)
+            if v in edges:graph.setdefault(v,set()).add(k)
     seen=set(roots);pending=list(roots)
     while pending:
         for v in graph.get(pending.pop(),()):
             if v not in seen:seen.add(v);pending.append(v)
     return seen
+
+
+def planning_links(q,r,*,known=None):
+    """The subject's job state is normalized out of the graph. Pin its
+    disclosed instructions explicitly in every planning path instead."""
+    return extract(q.project,r.get("prior_plan") or "",r.get("retry_reason") or "",
+                   (r.get("screening") or {}).get("reason",""),known=known)
 
 
 def capture(q,r,comp):
@@ -102,10 +114,7 @@ def capture(q,r,comp):
         rows,edges=snapshot(q,n,cohort,comp)
         shown=presented(q,n,comp)
         roots={n,*shown}
-        if r.get("prior_plan"):roots.update(extract(q.project,r["prior_plan"],known=visible(q)))
-        if r.get("retry_reason"):roots.update(extract(q.project,r["retry_reason"],known=visible(q)))
-        if isinstance(r.get("screening"),dict):
-            roots.update(extract(q.project,r["screening"].get("reason",""),known=visible(q)))
+        roots.update(planning_links(q,r,known=visible(q)))
     except (KeyError,TypeError,ValueError,AttributeError):return None
     target=number(q.project,r.get("related"))
     if target:roots.add(target)

@@ -6,10 +6,11 @@ text or worker callback supplies configuration or proof.
 import argparse,re,subprocess,sys,tempfile
 from copy import deepcopy
 from pathlib import Path
+from . import same_ref
 from .api import data,need,sha,jsonfile,unique
-from .dispatch import Queue
+from .dispatch import Queue, verified_handle, PostCommitUnknown
 from .issue_store import GitHub,decode
-from .project import load
+from .project import load, Project
 from .additive_migration import BOARD_FIELDS,verified_outbox
 from .quality import check
 
@@ -193,6 +194,9 @@ def review_history(q,r):
     raise ValueError("DEPENDENCY_PROVENANCE_MISSING")
 
 def prepare(q,new,job,approval):
+    same_ref.current(q.project,q.rev,q.board,q.issues)
+    from . import durable, plan_inputs
+    need(not q.pending_promotion,"PROMOTION_RECONCILE_REQUIRED")
     changes=validate_pair(q.project,new)
     need(type(approval) is str and 0<len(approval)<=500 and approval.strip()==approval,"DEPENDENCY_APPROVAL_REFERENCE")
     need(q.rev and q.board["version"]==3 and set(q.board)<=BOARD_FIELDS and not q.missing,"DEPENDENCY_QUEUE_STATE")
@@ -209,6 +213,8 @@ def prepare(q,new,job,approval):
     verified_outbox(q);need(not q.outbox_status.get("publishing"),"DEPENDENCY_DRAIN_OUTBOX")
     for issue,h in q.board["heads"].items():
         need(sum((c.get("user") or {}).get("login")==q.project.owner and sha(c["body"].encode())==h for c in q.issues[issue]["notes"])==1,"DEPENDENCY_RECEIPT")
+    need(plan_inputs.current(q,r),"DEPENDENCY_INPUT_CHANGED")
+    durable.verify_migration_history(q.store,(q.rev,q.board,q.issues),audit_legacy=True)
     history=review_history(q,r)
     old=q.project;target=GitHub(False,new)
     q.model.proposed(r["candidate"],q.basis,r["worker_job"])
@@ -228,6 +234,10 @@ def prepare(q,new,job,approval):
               worker=r["worker"],worker_job=r["worker_job"],review_head=q.board["heads"][n],approval_reference=approval,
               heads_sha256=sha(data(q.board["heads"])),board_sha256=sha(data(q.board)),issues_sha256=sha(data(q.issues)),
               history=history,changes=changes,old_preflight=old_pre,new_preflight=new_pre,proof=proof,quality_receipt_sha256=quality_hash)
+    # Persist only the two changed selector fields, preserving exact list
+    # order. A quarantined candidate cannot run with its expanded selectors.
+    plan["previous_fields"]={k:{field:old.model["resources"][k][field]
+                                  for field in ("dependencies","uv_groups")} for k in changes}
     plan["plan_sha256"]=sha(data(plan))
     return plan
 
@@ -248,16 +258,24 @@ def apply(old,new,job,approval,expected,callback,*,stopped=False,approved=False)
     # Only the trusted entry point supplies this in-memory transition. The
     # existing finish path still checks independent running reviewer and quality.
     need(q.store.snapshot()==(q.rev,q.board,q.issues),"DEPENDENCY_SOURCE_CHANGED")
-    before=deepcopy(q.board);old_rows=deepcopy(q.rows);old_outbox=deepcopy(q.outbox_status)
+    q._whole_before=deepcopy((q.board,q.rows,q.outbox_status))
     q._whole_dependency=(new,plan)
-    result=q.handle("finish",callback)
-    target=Queue(GitHub(False,new))
+    result=verified_handle(q,"finish",callback)
+    need(result.get("advanced") is True,"DEPENDENCY_NOT_CONFIRMED")
+    return result|dict(receipt_verified=True,project=new.identity,plan_sha256=expected)
+
+
+def verify_transition(q,target,result):
+    """Special migration invariants run inside the common pre-seal fence."""
+    before,old_rows,old_outbox=q._whole_before
+    new,plan=q._whole_dependency
+    expected=plan["plan_sha256"]
     need(target.basis==plan["candidate"] and target.board["project"]==new.identity and target.board["seq"]==plan["seq"]+1
          and not target.active_rows and not target.missing and target.rows[result["issue"]]["dependency_transition"]["plan_sha256"]==expected,
          "DEPENDENCY_READBACK_MISMATCH")
     n=result["issue"]
-    need(all(before[k]==target.board[k] for k in before if k not in
-             {"seq","transition","project","basis","basis_updated_at","heads","pending","active","inspection_events"})
+    need(same_ref.FIELD not in target.board and all(before[k]==target.board[k] for k in before if k not in
+             {same_ref.FIELD,"basis_review_v1","seq","transition","project","basis","basis_updated_at","heads","pending","active","inspection_events"})
          and target.board["heads"]==before["heads"]|{n:target.board["heads"][n]}
          and target.rows==old_rows|{n:target.rows[n]}
          and all(target.inspections.get(k)==v for k,v in before["inspection_events"].items())
@@ -265,7 +283,34 @@ def apply(old,new,job,approval,expected,callback,*,stopped=False,approved=False)
              {__import__("studio.inspection_flow",fromlist=["event_key"]).event_key(plan["candidate"],p)
               for p in new.workflow["perspectives"]}
          and target.outbox_status==old_outbox,"DEPENDENCY_HISTORY_READBACK")
-    return result|dict(receipt_verified=True,project=new.identity,plan_sha256=expected)
+    need(target.pending_promotion and target.pending_promotion["parent"]==plan["expected_ref"]
+         and target.pending_promotion["issue"]==n and target.pending_promotion["previous"]==plan["basis"],
+         "DEPENDENCY_PROMOTION_BINDING")
+
+
+def restore_config(q,old,row):
+    """Reconstruct the source using only an authenticated review receipt."""
+    t=row["dependency_transition"]
+    cfg=deepcopy(q.project.cfg)
+    for name,fields in t["previous_fields"].items():
+        need(set(fields)=={"dependencies","uv_groups"},"DEPENDENCY_RESTORE_FIELDS")
+        cfg["model"]["resources"][name].update(fields)
+    source=Project(cfg)
+    need(t["expected_ref"]==q.pending_promotion["parent"]
+         and t["source_identity"]==old["project"]==source.identity
+         and t["target_identity"]==q.project.identity
+         and t["source_config"]==sha(data(source.cfg)) and t["target_config"]==sha(data(q.project.cfg))
+         and validate_pair(source,q.project)==t["changes"],"DEPENDENCY_RESTORE_BINDING")
+    source_store=GitHub(True,source)
+    source_store.authorize()
+    source_store.model.verify_source(source_store.api,old["basis"])
+    source_store.delta().preflight(old["basis"])
+    same_ref.current(source,t["expected_ref"],old,q.issues)
+    q._publication_store=source_store
+    q.board["project"]=source.identity
+    if same_ref.FIELD in old:q.board[same_ref.FIELD]=old[same_ref.FIELD]
+    return source.identity
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -279,5 +324,7 @@ def main():
                  __import__("json").load(sys.stdin,object_pairs_hook=unique),stopped=a.old_launcher_stopped,approved=a.user_approved)
 if __name__=="__main__":
     try:print(data(main()).decode())
+    except PostCommitUnknown as e:
+        print(data(e.result|dict(advanced=False,receipt_verified=False)).decode());sys.exit(2)
     except (ValueError,TypeError,KeyError,IndexError,AttributeError,OSError,RuntimeError,subprocess.SubprocessError) as e:
         print(data(dict(error=str(e),launch=False,run=False)).decode());sys.exit(2)

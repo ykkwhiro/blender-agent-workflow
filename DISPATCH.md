@@ -68,3 +68,27 @@ already assigned/running job, change ticket content/hold labels to pause editing
 reservations, or create a durable pause. Normal claim/publication records
 are still written. Without the flags, the normal unfiltered order resumes.
 Unknown, duplicate, empty and edit-capable role values are rejected.
+
+### Direct worker planning (optional)
+
+See [DIRECT_WORKER.md](DIRECT_WORKER.md) for the grantless worker planning, native host continuation, dynamic reservation and optional specialist research flow.
+
+### Incremental findings
+
+While an inspection is running, its trusted host can send
+`{"action":"report-finding","payload":{"job":"…","thread":"…","finding":{"title":"Surface","problem":"Visible seam VIEW_A","reference":"front","priority":"高"}}}`
+over the existing producer session. For a durable inspection wrap just
+`{"finding":{…}}` in a fresh active turn's `durable-callback` using operation
+`report-finding`. Only the trusted host posts. Inspection has no edit grant.
+The normal final findings array may repeat already submitted items. Identity
+uses event, title including priority, problem and reference. A failure after
+the posting intent never causes another automatic POST. Read
+`queue.stream_pending` and run `reconcile-finding` with its event, id and
+current board seq. A single exact owner Issue is registered. Only if the
+sender is stopped and no Issue was created may the operator supply both
+`sender_stopped:true` and `confirmed_no_issue_created:true` to clear a missing
+intent. An unresolved intent blocks that inspection's terminal transition.
+Existing final-only inspection adapters remain compatible. To exploit live
+streaming, the provider adapter must forward intermediate findings.
+
+See [the opt-in v4 owner ledger](LEDGER_V4.md) for migration and asynchronous human-readable comments.

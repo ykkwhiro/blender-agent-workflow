@@ -174,22 +174,97 @@ def uv_dependencies(obj,um,deps):
             else:todo.extend(um.get(u,()))
     return result
 
+def mesh_material_state(mesh,*,bindings=False):
+    """Actual source and evaluated material dependencies of all Mesh users.
+    Object overrides and modifier-produced face materials are both required.
+    Retain default slots conservatively. The evaluated snapshot is not a
+    production edit; every temporary Mesh is cleared even on failure.
+    """
+    bpy=bpy_module();materials=set();rows=[]
+    def add(mat):
+        if mat is None:return None
+        original=mat.original if mat.is_evaluated else mat
+        need(original is not None and isinstance(original,bpy.types.Material)
+             and bpy.data.materials.get(original.name)==original,"EVALUATED_MATERIAL_ID_UNVERIFIED")
+        materials.add(original);return original.name
+    default=[add(m) for m in mesh.materials]
+    dg=None
+    for o in sorted((o for o in bpy.data.objects if o.data==mesh),key=lambda o:o.name):
+        slots=[(slot.link,add(slot.material)) for slot in o.material_slots]
+        row=[o.name,slots]
+        if o.modifiers:
+            if dg is None:
+                bpy.context.view_layer.update();dg=bpy.context.evaluated_depsgraph_get()
+            ev=o.evaluated_get(dg)
+            try:
+                temp=ev.to_mesh();need(temp is not None,"EVALUATED_MATERIAL_MESH_UNAVAILABLE")
+                evaluated=[add(m) for m in temp.materials]
+                effective=[(slot.link,add(slot.material)) for slot in ev.material_slots]
+                # A named Set Material input may be conditional and not appear
+                # in the current evaluated face set. Include explicit Material
+                # IDs in actual modifier node trees (including nested groups).
+                # Unresolved external assignment is not supplied as an editable ID.
+                group_sets={}
+                for mod in o.modifiers:
+                    if mod.type!="NODES" or not mod.node_group:continue
+                    seen=set();todo=[mod.node_group]
+                    while todo:
+                        group=todo.pop()
+                        if group in seen:continue
+                        seen.add(group)
+                        for n in group.nodes:
+                            if n.type=="GROUP" and n.node_tree:todo.append(n.node_tree)
+                            for socket in n.inputs:
+                                val=getattr(socket,"default_value",None)
+                                if isinstance(val,bpy.types.Material):add(val)
+                    for key in mod.keys():
+                        val=mod[key]
+                        if isinstance(val,bpy.types.Material):add(val)
+                    group_sets[mod.name]=seen
+                if bindings:
+                    # Modifier identity/actual face assignment are part of
+                    # the rebase dependency. GN group semantics is pinned,
+                    # not merely its name. Unsupported RNA fails closed.
+                    mods=[]
+                    for mod in o.modifiers:
+                        groups=group_sets.get(mod.name,set())
+                        mods.append([mod.name,mod.type,rna(mod),[(ident(g),semantic(g)) for g in sorted(groups,key=ident)]])
+                    row += [mods,evaluated,effective,[p.material_index for p in temp.polygons]]
+            finally:ev.to_mesh_clear()
+        if bindings:rows.append(row)
+    return sorted(materials,key=ident),[default,rows] if bindings else None
+
+def mesh_materials(mesh):
+    return mesh_material_state(mesh)[0]
+
 def coordinate_attributes(mesh):
     """Actual image-vector ancestry, not every Attribute shader node.
     Unknown group ancestry conservatively protects all FLOAT_COLOR attributes.
     """
     names=set();unknown=False
-    materials=[m for m in mesh.materials if m and m.use_nodes]
-    for mat in materials:
-        for node in mat.node_tree.nodes:
+    materials=[m for m in mesh_materials(mesh) if m.use_nodes]
+    # Follow each actual shader tree and nested ShaderNodeTree independently.
+    # Cross-group sockets are deliberately conservative when an image's
+    # Vector ancestry depends on them; a group used only for ordinary color
+    # does not by itself protect the entire mesh's color attributes.
+    trees=[m.node_tree for m in materials];seen_trees=set()
+    while trees:
+        tree=trees.pop()
+        if tree is None or tree in seen_trees:continue
+        seen_trees.add(tree)
+        for node in tree.nodes:
+            if node.type=="GROUP" and node.node_tree and node.node_tree.bl_idname=="ShaderNodeTree":trees.append(node.node_tree)
             if node.type!="TEX_IMAGE" or not node.image:continue
             todo=[l.from_node for l in node.inputs["Vector"].links];seen=set()
             while todo:
                 n=todo.pop()
                 if n in seen:continue
                 seen.add(n)
-                if n.type=="ATTRIBUTE":names.add(n.attribute_name)
-                if n.type=="GROUP":unknown=True
+                if n.type in ("ATTRIBUTE","VERTEX_COLOR"):
+                    name=n.attribute_name if n.type=="ATTRIBUTE" else n.layer_name
+                    if name:names.add(name)
+                    else:unknown=True # active/unspecified color attribute
+                if n.type in ("GROUP","GROUP_INPUT"):unknown=True
                 todo.extend(l.from_node for s in n.inputs for l in s.links)
     bpy=bpy_module()
     for g in bpy.data.node_groups:
