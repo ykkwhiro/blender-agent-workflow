@@ -66,6 +66,7 @@ def index(q):
                 from . import hold_retry
                 marker = old.get(hold_retry.FIELD)
                 if marker:
+                    need(hold_retry.qa_current(q,old), "HOLD_QA_REQUIRED")
                     # Only the original study and its distinct planning step.
                     need((old["event"]=="retry" or opt.get("task")=="plan")
                          and marker["inputs"]==sha(data(inputs))

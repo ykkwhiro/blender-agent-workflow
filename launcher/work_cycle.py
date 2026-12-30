@@ -116,7 +116,7 @@ class WorkCycle:
 
         start = h.start_offer(offer,tip,validate)
         if start.get("run") is not True:
-            return "start_declined"
+            return start.get("reason","start_declined")
         j = start["job"]
         need(j["job"]==job and j["role"]==role,"WORK_START")
         if review is not None:
@@ -135,6 +135,8 @@ class WorkCycle:
         need(work_routes.pinned(current,current_row)==route and
              current_row["thread"]==route["thread"],"WORK_ROUTE_CHANGED")
         contract = completion.native_contract(current,job)
+        if not hold_retry.qa_current(current,current_row):
+            return "awaiting_confirmed_stop"
         # Trusted adapter retains binding and grants. Only folder goes to the role.
         try:
             receipt = port.dispatch_once(contract,route,staged["folder"],start,packet,
@@ -171,11 +173,11 @@ class WorkCycle:
         if enabled:
             ready=hold_retry.ordered(q)
             rows=[(o["issue"],q.managed[o["issue"]]) for o in ready]
-            rows.extend((n,r) for n,r in q.managed.items() if r["state"]=="failed")
+            rows.extend((n,r) for n,r in q.managed.items() if r["state"]=="failed" and r.get("role")=="research")
         for n,r in rows:
             if hold_retry.FIELD in r:
                 continue
-            if enabled and r.get("state")=="held":
+            if enabled and hold_retry.candidate(r):
                 proof=hold_retry.eligible(q,n)
                 if not proof:
                     continue

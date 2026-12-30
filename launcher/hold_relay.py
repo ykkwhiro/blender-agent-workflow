@@ -97,6 +97,8 @@ def emit(h,q,tip,offer,approved,root,reserve):
              and not row.get("study") and row["basis"]==current.basis
              and eligible(current,approved,root,row), "RELAY_INPUT_CHANGED")
     check(q)
+    if not hold_retry.qa_current(q,q.active_rows[job]):
+        return dict(status="hold_qa_required")
     packet = h.admit(offer,never_dispatched=True)
     if packet["status"]!="ready":
         return dict(status="needs_input")
@@ -110,6 +112,8 @@ def emit(h,q,tip,offer,approved,root,reserve):
     folder = staged["folder"]
     text = (folder/"prompt.txt").read_text(encoding="utf-8")
     start = h.start_offer(offer,tip,check)
+    if start.get("reason")=="hold_qa_required":
+        return dict(status=start["reason"])
     need(start.get("run") is True and not start.get("grant"),"RELAY_START_DECLINED")
     current,_ = h.snapshot()
     check(current)
@@ -129,6 +133,8 @@ def emit(h,q,tip,offer,approved,root,reserve):
     request = dict(threadId=route["thread"], model=hold_retry.MODEL, input=text)
     record = dict(status="relay_issued",confirmed=False,thread=route["thread"],
                   request_sha256=sha(data(request)),actual_model=None)
+    if not hold_retry.qa_current(current,row):
+        return dict(status="awaiting_confirmed_stop",job=job)
     # Never reprint an issued request, even if the caller loses stdout.
     h.db.execute("INSERT INTO events VALUES (?,?,?,?)",
                  (h.project,"launch-"+job,sha(data(contract)),data(record).decode()))

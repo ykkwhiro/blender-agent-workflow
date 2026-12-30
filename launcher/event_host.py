@@ -198,6 +198,9 @@ class EventHost:
         self._clear()
         job,route,model = offer["job"],offer["work_assignment"],offer.get("model")
         need(route["mode"]=="native" and self._allowed(route), "HOST_POLICY")
+        class MissingQA(Exception):
+            pass
+
         def check_start(fresh):
             row = fresh.active_rows[job]
             need(row["state"]=="assigned" and row["seq"]==offer["claim_seq"] and
@@ -205,6 +208,8 @@ class EventHost:
             validate(fresh)
             if model:
                 need(hold_retry.request(row)==model==hold_retry.MODEL,"MODEL_UNAVAILABLE")
+                if not hold_retry.qa_current(fresh,row):
+                    raise MissingQA
                 fresh._requested_model=model
             # Only fence after all pre-CAS checks pass.
             self.db.execute("INSERT INTO events VALUES (?,?,?,NULL)", (*key,sha(data(offer))))
@@ -212,8 +217,11 @@ class EventHost:
         # Once start is committed this job is no longer an offer, even after
         # restart or an unknown send. Persist only the uncertain CAS fence.
         key = (self.project,"start-"+job)
-        start = self.session._one("start",dict(job=job,thread=route["thread"]),
-                                   expected=tip,precheck=check_start)
+        try:
+            start = self.session._one("start",dict(job=job,thread=route["thread"]),
+                                      expected=tip,precheck=check_start)
+        except MissingQA:
+            return dict(run=False,reason="hold_qa_required")
         self.db.execute("DELETE FROM events WHERE project=? AND id=?",key)
         return start
 
