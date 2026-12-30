@@ -28,7 +28,7 @@ def missing(q,row):
     """Check the actual worker projection, including inherited file IDs, before reserving."""
     if not (row.get("ticket_study") or q.project.cfg.get(FLAG)):
         return []
-    from launcher.ticket_context import context
+    from .ticket_context import context
     job = q.job(dict(row,role="worker",state="assigned"))
     if "hold" in job["role_inputs"]:
         return [job["role_inputs"]["hold"]]
