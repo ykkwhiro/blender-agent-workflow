@@ -36,6 +36,14 @@ def missing(q,row):
     return packet.get("fields",[])
 
 
+def study_inputs(q, n, old):
+    probe = dict(issue=n, role="research", job="0"*32, basis=q.basis,
+                 ticket_study=True, prior_plan=old.get("plan") or old.get("prior_plan"))
+    if old.get("match")=="recurrence":
+        probe.update(match="recurrence",related=old["related"])
+    return evidence.capture(q,probe,None)
+
+
 def index(q):
     """Validate the selected ticket before a claim can leave a producer fence."""
     if not q.project.cfg.get(FLAG) or q.legacy:
@@ -50,15 +58,18 @@ def index(q):
                 if event["basis"]!=q.basis or not event.get("inputs",{}).get("conditions"):
                     continue
             elif opt["role"]=="research":
-                probe = dict(issue=n, role="research", job="0"*32, basis=q.basis,
-                             ticket_study=True, prior_plan=old.get("plan") or old.get("prior_plan"))
-                if old.get("match")=="recurrence":
-                    probe.update(match="recurrence",related=old["related"])
-                evidence.capture(q,probe,None)
+                inputs = study_inputs(q,n,old)
                 if (old.get("study") and old["state"]=="discovered" and old.get("event")=="finish"
                         and old["source"]==q.info[n]["source"] and old["basis"]==q.basis
                         and evidence.current(q,old,old["study_inputs"])):
                     opt["task"]="plan"
+                from . import hold_retry
+                marker = old.get(hold_retry.FIELD)
+                if marker:
+                    # Only the original study and its distinct planning step.
+                    need((old["event"]=="retry" or opt.get("task")=="plan")
+                         and marker["inputs"]==sha(data(inputs))
+                         and marker["source"]==q.info[n]["source"], "HOLD_RETRY_INPUT_CHANGED")
             elif opt["role"]=="worker":
                 # plan_inputs.current already verified the linked files and hashes.
                 fields = missing(q,old)

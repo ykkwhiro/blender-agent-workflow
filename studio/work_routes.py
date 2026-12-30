@@ -102,6 +102,8 @@ def choose(q, option, policy=None):
         if row.get("study"):
             excluded.add(row.get("planned_by"))
     for route in q.work_routes:
+        if "astra_retry_v1" in row and (route["mode"]!="native" or getattr(q,"local_host",False)):
+            continue
         if route["role"]!=role or route["actor"] in excluded or route["thread"] in excluded:
             continue
         if policy is not None:

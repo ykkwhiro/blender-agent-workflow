@@ -60,6 +60,8 @@ class Project:
         need(type(cfg.get("direct_worker_v1",False)) is bool and (not cfg.get("direct_worker_v1") or self.workflow),"DIRECT_WORKER_CONFIG")
         need(type(cfg.get("research_intake_v1", False)) is bool and
              (not cfg.get("research_intake_v1") or self.workflow and self.component), "RESEARCH_INTAKE_CONFIG")
+        need(type(cfg.get("astra_retry_v1",False)) is bool and
+             (not cfg.get("astra_retry_v1") or cfg.get("research_intake_v1")), "ASTRA_RETRY_CONFIG")
         order = cfg.get("research_order_v1", [])
         need(type(order) is list and all(type(n) is str and re.fullmatch("[1-9][0-9]*",n) for n in order)
              and len(set(order)) == len(order) and (not order or cfg.get("research_intake_v1")),
@@ -131,7 +133,7 @@ class Project:
         # Capacity tuning does not rewrite history; incompatible project/lock/model policies do.
         # Absolute local directory can differ on a metadata-only research runner.
         policy = {k: v for k, v in self.cfg.items() if k not in
-                  {"research_order_v1", "research_intake_v1", "capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "work_routes_v1", "local_host_actors_v1", "durable_endpoints_v1", "migration_origins_v1", "direct_worker_v1"}}
+                  {"astra_retry_v1", "research_order_v1", "research_intake_v1", "capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "work_routes_v1", "local_host_actors_v1", "durable_endpoints_v1", "migration_origins_v1", "direct_worker_v1"}}
         policy["model"] = {k: v for k, v in self.model.items() if k != "root"}
         return sha(data(policy))
 

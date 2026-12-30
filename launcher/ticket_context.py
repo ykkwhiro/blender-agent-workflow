@@ -123,6 +123,8 @@ def context(job, brief=None):
                   reference=reference,materials=refs,acceptance=brief.get("acceptance"),
                   scope=allowed,operation_types=operations,
                   allow_edit=editing and job.get("allow_edit") is True)
+    if job.get("hold_reason"):
+        packet["hold_reason"]=job["hold_reason"]
     if role=="research" and task=="plan":
         packet["study"]=job["study"]
     if task=="research" and "comparison" not in job:

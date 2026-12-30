@@ -4,7 +4,7 @@ import sqlite3
 import secrets
 from copy import deepcopy
 
-from studio import completion, durable, inspection_flow, work_routes, ticket_links
+from studio import completion, durable, inspection_flow, work_routes, ticket_links, hold_retry
 from launcher.ticket_context import binding_for, context
 from studio.api import data, need, sha
 
@@ -203,6 +203,7 @@ class EventHost:
             route = work_routes.pinned(q, row)
             offers.append(dict(job=row["job"], role=row["role"], claim_seq=row["seq"],
                                **({"task":"plan"} if row["role"]=="research" and row.get("study") else {}),
+                               **({"model":hold_retry.request(row)} if hold_retry.request(row) else {}),
                                claim_receipt=durable.receipt(q, row), work_assignment=route,
                                status="policy_hold" if not self._allowed(route) else
                                "needs_input" if row["job"] in questions else
@@ -222,6 +223,8 @@ class EventHost:
             if row["state"]=="running":
                 key = dict(project=self.project,job=job,issue=row["issue"],role=row["role"],
                            event=row.get("event"),row_seq=row["seq"],row_receipt=durable.receipt(q,row))
+                if hold_retry.request(row):
+                    key["model"]=hold_retry.request(row)
                 body = read_result(key)
                 if body is None:
                     continue
@@ -333,7 +336,9 @@ class EventHost:
                     need(r["state"] == "held" and body.get("sender_stopped") is True, "HOST_RETRY")
                 else:
                     r = q.rows[str(body["issue"])]
-                    if research_clearance is None:
+                    if isinstance(research_clearance,dict):
+                        need(research_clearance==hold_retry.eligible(q,r["issue"]),"HOST_HOLD_CLEARANCE")
+                    elif research_clearance is None:
                         need(r["state"] == "failed", "HOST_RETRY")
                     else:
                         n = r["issue"]
@@ -370,10 +375,14 @@ class EventHost:
                 # a stale reassessment decision against a different source.
                 if kind=="retry" and "issue" in body:
                     n=str(body["issue"])
+                    astra = isinstance(research_clearance,dict)
                     if (n not in fresh.info or fresh.info[n]["source"]!=q.info[n]["source"]
-                            or fresh.info[n]["blocked"]):
+                            or fresh.info[n]["blocked"]
+                            or astra and research_clearance!=hold_retry.eligible(fresh,n)):
                         self.db.execute("DELETE FROM events WHERE project=? AND id=? AND result IS NULL",key)
                         raise ValueError("HOST_RETRY_INPUT_CHANGED")
+                    if astra:
+                        fresh._hold_retry=research_clearance
             result = self.session._one(action, body, expected=tip, precheck=verify_retry)
             if result.get("created_issue"):
                 reply["issue"] = result["created_issue"]

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from . import work_routes, plan_inputs, basis, controller, screening, inspection_flow, durable, research_guard, screen_retry, direct_worker
 from .api import data, need, sha, unique
 from .intake import text
-from . import role_inputs, ticket_links
+from . import role_inputs, ticket_links, hold_retry
 from .issue_store import GitHub, encode, read_records
 from .project import load, DEFAULT_PATH
 from .scheduler import admit, max_effective
@@ -439,6 +439,8 @@ class Queue:
             model_edits_require_grant=True,
         )
         if r["role"] in ("research","worker"):
+            if hold_retry.FIELD in r:
+                out["hold_reason"]=r[hold_retry.FIELD]["reason"]
             role_inputs.describe(self, r, out)
         if direct_worker.planning(r):
             return direct_worker.contract(self,r,out)
@@ -961,6 +963,8 @@ class Queue:
                 r["ticket_study"] = True
                 if old.get("match")=="recurrence":
                     r.update(match="recurrence",related=old["related"])
+            if hold_retry.FIELD in old:
+                r[hold_retry.FIELD]=old[hold_retry.FIELD]
             r.update(work_route=work_routes.binding(route),
                      issue=n, job=secrets.token_hex(16), role=o["role"], state="assigned",
                      thread=None, priority=o["priority"], base=self.basis["commit"],
@@ -1062,6 +1066,9 @@ class Queue:
                 if r.get("plan") or r.get("prior_plan"):
                     retry.update(prior_plan=r.get("plan") or r["prior_plan"],
                                  prior_basis=r.get("basis") if r.get("plan") else r.get("prior_basis"))
+            approved = getattr(self,"_hold_retry",None)
+            if approved is not None:
+                retry[hold_retry.FIELD]={k:approved[k] for k in ("receipt","model","reason","source","basis","inputs")}
             if quarantine:
                 from .ledger import quarantine_waiting
                 retry.update(quarantine_waiting(self, n, r, x))
@@ -1093,6 +1100,12 @@ class Queue:
             need(direct_worker.dependencies_current(self,r), "STALE_DIRECT_WORKER_PLAN")
         if r["role"]=="review" and cmd in ("start","resume"):
             need(direct_worker.dependencies_current(self,r), "STALE_DIRECT_WORKER_PLAN")
+        if cmd=="finish" and hold_retry.FIELD in r:
+            need(getattr(self,"_observed_model",None)==hold_retry.request(r)==hold_retry.MODEL,
+                 "ASTRA_TERMINAL_REQUIRED")
+        if cmd=="start" and hold_retry.FIELD in r:
+            need(getattr(self,"_requested_model",None)==hold_retry.request(r)==hold_retry.MODEL,
+                 "ASTRA_HOST_REQUIRED")
         if cmd == "release":
             if r.get("quality_pending"):need(x.get("capture_stopped") is True,"CONFIRM_QUALITY_CAPTURE_STOPPED")
             need(x["seq"] == r["seq"], "STALE_RELEASE")

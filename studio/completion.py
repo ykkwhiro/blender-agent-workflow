@@ -6,7 +6,7 @@ output. No provider calls, new ledger, final adoption, or implicit retries.
 from datetime import datetime
 import subprocess
 from .api import data, need, sha
-from . import durable, work_routes
+from . import durable, work_routes, hold_retry
 from .dispatch import PostCommitUnknown
 
 ACTIONS=("complete-and-dispatch","native-completion-contract")
@@ -28,7 +28,8 @@ def native_contract(q,job):
 def native_receipt(x):
     # The host, not the worker, attests the actual native provider turn and
     # callback bytes. Binding does NOT authenticate provider evidence itself.
-    return sha(data({"kind":"native-completion-v1",**{k:x[k] for k in NATIVE_FIELDS|{
+    model = {"actual_model"} if "actual_model" in x else set()
+    return sha(data({"kind":"native-completion-v1",**{k:x[k] for k in NATIVE_FIELDS|model|{
         "turn","outcome","provider_evidence","observed_at","operation","payload"}}}))
 
 
@@ -61,10 +62,14 @@ def durable_validate(q,o,c,p):
 
 
 def native_validate(q,x,p):
-    need(type(x) is dict and set(x)==NATIVE_TERMINAL,"COMPLETION_NATIVE_FIELDS")
+    need(type(x) is dict and "job" in x,"COMPLETION_NATIVE_FIELDS")
     expected=native_contract(q,x["job"])
-    need(all(x[k]==v for k,v in expected.items()),"COMPLETION_NATIVE_STALE")
     row=q.active_rows[x["job"]]
+    model=hold_retry.request(row)
+    need(set(x)==NATIVE_TERMINAL|({"actual_model"} if model else set()),"COMPLETION_NATIVE_FIELDS")
+    if model:
+        need(x["actual_model"]==model==hold_retry.MODEL,"COMPLETION_MODEL_MISMATCH")
+    need(all(x[k]==v for k,v in expected.items()),"COMPLETION_NATIVE_STALE")
     need(durable.ident(x["turn"]) and x["outcome"] in ("completed","failed","cancelled")
          and durable.digest(x["provider_evidence"]) and x["provider_receipt"]==native_receipt(x),"COMPLETION_NATIVE_EVIDENCE")
     durable.observed_time(x["observed_at"])
@@ -140,11 +145,13 @@ def _chain(session,q,tip,p,kind,x,*,reserve_only=False):
             phase="callback"
             done=step("durable-callback",c,precheck=lambda q:durable_validate(q,o,c,p))
         elif kind=="native":
+            def rebind(current):
+                # Rebind the validated terminal on the fresh pre-CAS tip.
+                need(native_contract(current,t["job"])=={k:t[k] for k in NATIVE_FIELDS},
+                     "COMPLETION_NATIVE_STALE")
+                current._observed_model=t.get("actual_model")
             done=step(t["operation"],t["payload"]|{"job":t["job"],"thread":t["thread"]},
-                      # The authenticated bytes have been checked once. Rebind
-                      # the running job on the fresh, identical pre-CAS tip.
-                      precheck=lambda q:need(native_contract(q,t["job"])==
-                          {k:t[k] for k in NATIVE_FIELDS},"COMPLETION_NATIVE_STALE"))
+                      precheck=rebind)
         if kind is not None:
             need(done.get("poll") is True and done.get("run") is False and done.get("launch") is False,"COMPLETION_CALLBACK_NOT_TERMINAL")
             out.update(completion_confirmed=True,completion=safe_result(done))
