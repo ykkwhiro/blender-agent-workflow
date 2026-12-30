@@ -106,27 +106,15 @@ class WorkCycle:
         parent, reserve = port.workspace(offer)
         need(Path(parent).is_dir() and type(reserve) is int and reserve >= 0, "WORK_SPACE")
 
-        def check_start(fresh):
-            row = fresh.active_rows[job]
-            need(row["state"]=="assigned" and row["seq"]==offer["claim_seq"] and
-                 durable.receipt(fresh,row)==offer["claim_receipt"] and work_routes.pinned(fresh,row)==route
-                 and port.authorize(offer) is True,"WORK_OFFER_CHANGED")
+        def validate(fresh):
+            need(port.authorize(offer) is True,"WORK_OFFER_CHANGED")
             if role == "review":
                 need(quality_report.review_pin(fresh.project,fresh.job(fresh.active_rows[job]))==pin,
                      "WORK_REVIEW_CHANGED")
-
             if model:
-                need(hold_retry.request(row)==model and self.model_available(),"MODEL_UNAVAILABLE")
-                fresh._requested_model=model
-            # Only fence after all pre-CAS checks pass.
-            h.db.execute("INSERT INTO events VALUES (?,?,?,NULL)", (*key,sha(data(offer))))
+                need(self.model_available(),"MODEL_UNAVAILABLE")
 
-        # Once start is committed this job is no longer an offer, even after
-        # restart or an unknown send. Persist only the uncertain CAS fence.
-        key = (h.project,"start-"+job)
-        start = h.session._one("start",dict(job=job,thread=route["thread"]),
-                                   expected=tip,precheck=check_start)
-        h.db.execute("DELETE FROM events WHERE project=? AND id=?",key)
+        start = h.start_offer(offer,tip,validate)
         if start.get("run") is not True:
             return "start_declined"
         j = start["job"]
@@ -181,11 +169,7 @@ class WorkCycle:
         enabled=q.project.cfg.get(hold_retry.FIELD)
         rows=q.managed.items()
         if enabled:
-            from studio.scheduler import admit
-            studies=[dict(role="research",issue=n) for n,r in rows
-                     if r["state"]=="held" and hold_retry.FIELD not in r and not q.info[n]["blocked"]]
-            studies.sort(key=lambda item:(q.info[item["issue"]]["priority"],int(item["issue"])))
-            ready=admit(q.project,studies,q.active_rows.values(),q.ready_count)
+            ready=hold_retry.ordered(q)
             rows=[(o["issue"],q.managed[o["issue"]]) for o in ready]
             rows.extend((n,r) for n,r in q.managed.items() if r["state"]=="failed")
         for n,r in rows:
@@ -205,9 +189,7 @@ class WorkCycle:
                 if not decide or decide(dict(proof))!=proof:
                     self.waiting[n]="clearance_required"
                     continue
-                event=dict(version="host-event.v1",project=h.project,type="retry",id="retry-"+r["job"],
-                           body=dict(issue=n,seq=r["seq"],reason="Authorized Astra reassessment"))
-                return h._handle(event,origin=(q,tip),research_clearance=proof)
+                return h.retry_study(q,tip,proof)
             if (r.get("role")!="research" or r.get("state") not in ("failed","held")
                     or not r.get("released") or not r.get("ticket_study") or q.info[n]["blocked"]):
                 continue

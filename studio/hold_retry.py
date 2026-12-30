@@ -32,3 +32,15 @@ def eligible(q, n):
 
 def request(row):
     return row.get(FIELD,{}).get("model")
+
+
+def ordered(q):
+    from studio.scheduler import admit
+    studies=[dict(role="research",issue=n) for n,r in q.managed.items()
+             if r["state"]=="held" and FIELD not in r and not q.info[n]["blocked"]]
+    studies.sort(key=lambda item:(q.info[item["issue"]]["priority"],int(item["issue"])))
+    return admit(q.project,studies,q.active_rows.values(),q.ready_count)
+
+
+def marker(proof):
+    return {k:proof[k] for k in ("receipt","model","reason","source","basis","inputs")}

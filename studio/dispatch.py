@@ -1068,7 +1068,7 @@ class Queue:
                                  prior_basis=r.get("basis") if r.get("plan") else r.get("prior_basis"))
             approved = getattr(self,"_hold_retry",None)
             if approved is not None:
-                retry[hold_retry.FIELD]={k:approved[k] for k in ("receipt","model","reason","source","basis","inputs")}
+                retry[hold_retry.FIELD]=hold_retry.marker(approved)
             if quarantine:
                 from .ledger import quarantine_waiting
                 retry.update(quarantine_waiting(self, n, r, x))

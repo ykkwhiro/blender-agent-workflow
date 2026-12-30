@@ -189,6 +189,34 @@ class EventHost:
         return (route["role"] in self.dispatch["native_roles"] if route["mode"]=="native"
                 else route["actor"] in self.dispatch["durable_actors"])
 
+    def retry_study(self,q,tip,proof):
+        event=dict(version="host-event.v1",project=self.project,type="retry",id="retry-"+proof["job"],
+                   body=dict(issue=proof["issue"],seq=proof["seq"],reason="Authorized Astra reassessment"))
+        return self._handle(event,origin=(q,tip),research_clearance=proof)
+
+    def start_offer(self,offer,tip,validate):
+        self._clear()
+        job,route,model = offer["job"],offer["work_assignment"],offer.get("model")
+        need(route["mode"]=="native" and self._allowed(route), "HOST_POLICY")
+        def check_start(fresh):
+            row = fresh.active_rows[job]
+            need(row["state"]=="assigned" and row["seq"]==offer["claim_seq"] and
+                 durable.receipt(fresh,row)==offer["claim_receipt"] and work_routes.pinned(fresh,row)==route,"WORK_OFFER_CHANGED")
+            validate(fresh)
+            if model:
+                need(hold_retry.request(row)==model==hold_retry.MODEL,"MODEL_UNAVAILABLE")
+                fresh._requested_model=model
+            # Only fence after all pre-CAS checks pass.
+            self.db.execute("INSERT INTO events VALUES (?,?,?,NULL)", (*key,sha(data(offer))))
+
+        # Once start is committed this job is no longer an offer, even after
+        # restart or an unknown send. Persist only the uncertain CAS fence.
+        key = (self.project,"start-"+job)
+        start = self.session._one("start",dict(job=job,thread=route["thread"]),
+                                   expected=tip,precheck=check_start)
+        self.db.execute("DELETE FROM events WHERE project=? AND id=?",key)
+        return start
+
     def pending(self):
         # The queue is a fresh view of assignments, never a copy of launch/grant data.
         return self._offers(self.snapshot()[0])
