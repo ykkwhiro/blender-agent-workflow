@@ -212,9 +212,12 @@ class MonitorTests(unittest.TestCase):
         missing = self.report(first["state"], self.runtime())
         self.assertIn("RUNNING_INSTANCE_MISSING", self.codes(missing, True))
         self.assertEqual(missing["metrics"]["actual_running"]["research"], 0)
+        self.assertEqual(missing["metrics"]["launch_wait_total"], 1)
+        self.assertEqual(missing["metrics"]["jobs"][0]["execution_state"], "launch_wait")
         self.advance(10)
         partial = self.report(missing["state"], self.runtime(coverage="partial"))
         self.assertIsNone(partial["metrics"]["actual_running"])
+        self.assertEqual(partial["metrics"]["jobs"][0]["execution_state"], "unknown")
         self.assertNotIn("RUNNING_INSTANCE_MISSING", self.codes(partial))
         self.assertTrue(any("RUNNING_INSTANCE_MISSING" in k for k in partial["unverified_alert_ids"]))
         self.assertFalse(any(n["event"] == "cleared" and n["code"] == "RUNNING_INSTANCE_MISSING"
@@ -222,6 +225,8 @@ class MonitorTests(unittest.TestCase):
         self.advance(10)
         found = self.report(partial["state"], self.runtime([{"job":who["job"], "role":"research",
                                       "thread":"r0","state":"running"}]))
+        self.assertEqual(found["metrics"]["launch_wait_total"], 0)
+        self.assertEqual(found["metrics"]["jobs"][0]["execution_state"], "running")
         self.assertTrue(any(n["event"] == "cleared" and n["code"] == "RUNNING_INSTANCE_MISSING"
                             for n in found["notifications"]))
 
