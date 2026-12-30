@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import os
+from time import monotonic
 from datetime import datetime, UTC
 from importlib.metadata import entry_points
 import json
@@ -9,64 +10,40 @@ from pathlib import Path
 
 from launcher import cold_handoff
 from launcher.event_host import EventHost
-from studio import completion, durable, hold_retry, human_notify, monitor, operations, quality_report, work_routes
+from launcher.work_runtime import WorkRuntime
+from launcher.ticket_worker import TicketWorker
+from launcher.ticket_queue import pull_next, accepts
+from studio import completion, hold_retry, human_notify, monitor, operations, quality_report, work_routes
 from studio.api import data, need, sha
 from studio.producer_session import ProducerSession
 from studio.project import load
 
 
 class WorkCycle:
-    def __init__(self, config, journal, port):
+    def __init__(self, config=None, journal=None, port=None, *, host=None, runtime=None,
+                 worker_factory=TicketWorker, queue_pull=pull_next):
         self.port = port
+        self.waiting = {}
+        self.host = self._connect(config, journal, port) if host is None else host
+        self.runtime = WorkRuntime(self.host, port, self.waiting) if runtime is None else runtime
+        self.worker_factory = worker_factory
+        self.queue_pull = queue_pull
+
+    @staticmethod
+    def _connect(config, journal, port):
         project = load(config)
         roles = list(port.roles)
         need(project.cfg.get("research_intake_v1") and port.project == project.identity
              and roles and set(roles) <= {"research","worker","inspection","review"}
              and port.source in ("replay","work"), "WORK_BINDING")
         policy = dict(native_roles=roles, durable_actors=[], max_steps=8, allow_review_pass=False)
-        self.host = EventHost(ProducerSession(str(config), True), project.identity, policy, journal)
-        self.host.db.execute("CREATE TABLE IF NOT EXISTS reports(project TEXT PRIMARY KEY, state TEXT)")
-        self.waiting = {}
+        host = EventHost(ProducerSession(str(config), True), project.identity, policy, journal,
+                         defer_refill=True)
+        host.db.execute("CREATE TABLE IF NOT EXISTS reports(project TEXT PRIMARY KEY, state TEXT)")
+        return host
 
-    def model_available(self):
-        supports = getattr(self.port,"supports_model",None)
-        try:
-            return callable(supports) and supports(hold_retry.MODEL) is True
-        except (TimeoutError,ConnectionError):
-            return False
-
-    def launch_record(self,job):
-        row=self.host.db.execute("SELECT result FROM events WHERE project=? AND id=?",
-                                 (self.host.project,"launch-"+job)).fetchone()
-        return json.loads(row[0]) if row else {}
-
-    def read(self, key):
-        # Only accept official, job-bound observations. Never synthesize a
-        # terminal receipt from an answer, elapsed time or missing process.
-        if key["role"] not in self.host.dispatch["native_roles"]:
-            return None
-        body = self.port.read_result(dict(key))
-        if body is not None:
-            need(body["kind"] == "native", "WORK_NATIVE_REQUIRED")
-        if key.get("model"):
-            job=key["job"]
-            launch=self.launch_record(job)
-            if body is None:
-                if not launch.get("confirmed"):
-                    self.waiting[job]=launch.get("status","delivery_unknown")
-            else:
-                terminal=body["terminal"]
-                if (terminal.get("actual_model")!=key["model"] or launch.get("status")=="model_mismatch"
-                        or launch.get("turn") and launch["turn"]!=terminal.get("turn")):
-                    self.waiting[job]="model_or_turn_mismatch"
-                    return None
-        return body
-
-    def approve(self, key, digest):
-        if self.port.approved(key,digest) is True:
-            return True
-        self.waiting[key["job"]] = "operator_approval_required"
-        return False
+    def launch_window(self, q):
+        return self.runtime.launch_window(q)
 
     def deliver(self, offer):
         h, port = self.host, self.port
@@ -75,13 +52,15 @@ class WorkCycle:
         if offer["status"] == "policy_hold" or route["mode"] != "native":
             return "policy_hold"
         model=offer.get("model")
-        if model and (model!=hold_retry.MODEL or not self.model_available()):
+        if model and (model!=hold_retry.MODEL or not self.runtime.model_available()):
             return "model_unavailable"
         if port.authorize(dict(offer,work_assignment=dict(route))) is not True:
             return "not_authorized"
         q,tip = h.snapshot()
         if offer not in h._offers(q):
             return "assignment_changed"
+        if not accepts(port, route, q.active_rows[job]):
+            return "stage_changed"
         if offer["status"] == "quality_capture_required":
             if port.capture(offer) is not True:
                 return "quality_capture_required"
@@ -106,13 +85,18 @@ class WorkCycle:
         parent, reserve = port.workspace(offer)
         need(Path(parent).is_dir() and type(reserve) is int and reserve >= 0, "WORK_SPACE")
 
+        context_id = self.runtime.open_context(route["actor"], job)
+        if context_id is None:
+            return "fresh_context_unavailable"
+
         def validate(fresh):
             need(port.authorize(offer) is True,"WORK_OFFER_CHANGED")
+            need(accepts(port, route, fresh.active_rows[job]), "WORK_STAGE_CHANGED")
             if role == "review":
                 need(quality_report.review_pin(fresh.project,fresh.job(fresh.active_rows[job]))==pin,
                      "WORK_REVIEW_CHANGED")
             if model:
-                need(self.model_available(),"MODEL_UNAVAILABLE")
+                need(self.runtime.model_available(),"MODEL_UNAVAILABLE")
 
         start = h.start_offer(offer,tip,validate)
         if start.get("run") is not True:
@@ -137,27 +121,7 @@ class WorkCycle:
         contract = completion.native_contract(current,job)
         if not hold_retry.qa_current(current,current_row):
             return "awaiting_confirmed_stop"
-        # Trusted adapter retains binding and grants. Only folder goes to the role.
-        try:
-            receipt = port.dispatch_once(contract,route,staged["folder"],start,packet,
-                                         **({"model":model} if model else {}))
-        except (TimeoutError,ConnectionError):
-            receipt = None
-        if not (type(receipt) is dict and receipt.get("contract")==contract and
-                durable.ident(receipt.get("turn"))):
-            return "delivery_unknown"
-        if not model:
-            return "dispatch_acknowledged"
-        actual=receipt.get("actual_model")
-        confirmed=receipt.get("started") is True and actual==model
-        status=("start_confirmed" if confirmed else "model_mismatch" if actual and actual!=model
-                else "awaiting_start_confirmation")
-        # Store only host observations in the existing private recovery journal.
-        record=dict(turn=receipt["turn"],confirmed=confirmed,status=status,
-                    actual_model=actual if durable.ident(actual) else None)
-        h.db.execute("INSERT INTO events VALUES (?,?,?,?)",
-                     (h.project,"launch-"+job,sha(data(contract)),data(record).decode()))
-        return status
+        return self.runtime.dispatch(contract, route, staged, start, packet, model, context_id=context_id)
 
     def retry(self):
         # Separate an explicit reassessment decision from a single retry
@@ -184,7 +148,7 @@ class WorkCycle:
                 if not any(rt["role"]=="research" and rt["mode"]=="native" for rt in q.work_routes):
                     self.waiting[n]="waiting_for_work_route"
                     continue
-                if not self.model_available():
+                if not self.runtime.model_available():
                     self.waiting[n]="model_unavailable"
                     continue
                 decide=getattr(self.port,"research_clearance",None)
@@ -216,7 +180,10 @@ class WorkCycle:
     def report(self):
         h = self.host
         q,_ = h.snapshot()
-        runtime = self.port.inventory()
+        try:
+            runtime = self.port.inventory()
+        except (TimeoutError, ConnectionError):
+            runtime = None
         signals = self.port.signals(q.rev,q.board["seq"])
         now = datetime.now(UTC)
         snap = dict(board=q.board,ref=q.rev,issues=q.issues,captured_at=monitor.fmt(now))
@@ -269,7 +236,7 @@ class WorkCycle:
             state=r["state"]
             row=dict(requested_model=model,ledger_state=state,confirmed=False,source=self.port.source)
             if state in ("running","held","failed"):
-                row.update(self.launch_record(r["job"]))
+                row.update(self.runtime.launch_record(r["job"]))
             if state=="running":
                 row["status"]=self.waiting.get(r["job"],row.get("status","delivery_unknown"))
             elif state in ("held","failed"):
@@ -291,21 +258,82 @@ class WorkCycle:
         old["monitor"]["at"] = current["policy"]["monitor"]["at"]
         return previous != current
 
+    def drain(self):
+        """Deliver old offers first, then claim one at a time under fresh admission."""
+        h = self.host
+        sent, attempted = {}, set()
+        retry_checked = retried = False
+        claims = 0
+        while True:
+            h._clear()
+            q, tip = h.snapshot()
+            roles, error = self.launch_window(q)
+            if error:
+                self.waiting["inventory"] = error
+                break
+            offers = h._offers(q)
+            # A successful quality capture changes the offer. Re-read it and
+            # allow the actual review start without waiting for another event.
+            offer = next((o for o in offers if o["role"] in roles
+                          and o["status"] != "policy_hold" and o["work_assignment"]["mode"] == "native"
+                          and (o["job"], o["status"] == "quality_capture_required") not in attempted), None)
+            if offer:
+                job = offer["job"]
+                attempted.add((job, offer["status"] == "quality_capture_required"))
+                sent[job] = self.deliver(offer)
+                if sent[job] in ("delivery_unknown","awaiting_confirmed_stop","model_mismatch"):
+                    self.waiting[job] = sent[job]
+                continue
+            for o in offers:
+                if o["work_assignment"]["mode"] == "native" and o["role"] in h.dispatch["native_roles"]:
+                    roles.discard(o["role"])
+                    self.waiting.setdefault(o["job"], sent.get(o["job"], "prior_start_pending"))
+            if claims >= h.dispatch["max_steps"]:
+                self.waiting["refill"] = "batch_limit"
+                break
+            step = self.queue_pull(h, q, tip, roles, self.waiting, worker_factory=self.worker_factory,
+                             stages=getattr(self.port, "ticket_stages", None),
+                             pick=getattr(self.port, "pick_ticket", None))
+            if step:
+                if step.get("reconcile"):
+                    return step | dict(dispatch=sent)
+                if step.get("assigned_job"):
+                    claims += 1
+                    continue
+                if step.get("reason") in ("maintenance_step_budget_exhausted", "ticket_changed"):
+                    self.waiting["refill"] = step["reason"]
+                break
+            if ("research" in roles and not retry_checked
+                    and any(r["role"] == "research" and r["mode"] == "native" for r in q.work_routes)):
+                retry_checked = True
+                result = self.retry()
+                if result:
+                    if result.get("reconcile"):
+                        return result | dict(dispatch=sent)
+                    retried = True
+                    continue
+            break
+        return dict(dispatch=sent, waiting=dict(self.waiting), retry=retried)
+
     def run(self, wait, *, interval=2.0):
         h = self.host
-        for batch in h.run(self.read,wait,interval=interval,changes=getattr(self.port,"changes",None),
-                           never_dispatched=self.port.never_dispatched,approve_review=self.approve):
+        feed = getattr(self.port, "changes", None)
+        deadline = None
+
+        def recheck():
+            return deadline is not None and monotonic() >= deadline
+
+        for batch in h.run(self.runtime.read,wait,interval=interval,changes=feed,recheck=recheck,
+                           never_dispatched=self.port.never_dispatched,approve_review=self.runtime.approve):
             if batch.get("reconcile") or batch.get("skipped"):
                 yield batch
                 continue
-            retried = self.retry()
-            if retried and retried.get("reconcile"):
-                yield retried
+            result = self.drain()
+            if result.get("reconcile"):
+                yield result
                 return
-            offers = h.pending() if retried else batch["pending"]
-            status = {offer["job"]:self.deliver(offer) for offer in offers}
-            yield self.report() | dict(completed=batch["completed"],dispatch=status,
-                                       waiting=dict(self.waiting),retry=bool(retried))
+            deadline = monotonic() + 30 if self.waiting else None
+            yield self.report() | dict(completed=batch["completed"]) | result
             self.waiting.clear()
 
 

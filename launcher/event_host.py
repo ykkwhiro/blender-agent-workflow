@@ -5,19 +5,21 @@ import secrets
 from copy import deepcopy
 
 from studio import completion, durable, inspection_flow, work_routes, ticket_links, hold_retry
-from launcher.ticket_context import binding_for, context
+from studio.ticket_context import binding_for, context, material, ticket_context
 from studio.api import data, need, sha
 
 
 class EventHost:
     """Keep this journal in a private directory. One caller serializes all events."""
 
-    def __init__(self, session, project, dispatch, journal):
+    def __init__(self, session, project, dispatch, journal, *, defer_refill=False):
         need(session.live and not session.research_only, "HOST_PRODUCER_REQUIRED")
         need(durable.digest(project) and dispatch.get("allow_review_pass") is False,
              "HOST_POLICY")
         self.session, self.project = session, project
         self.dispatch = deepcopy(dispatch)
+        # Native WorkCycle admits new work only after checking existing deliveries.
+        self.defer_refill = defer_refill
         need(str(journal) not in ("",":memory:"), "HOST_PERSISTENT_JOURNAL")
         self.db = sqlite3.connect(journal, isolation_level=None)
         self.db.execute("PRAGMA synchronous=FULL")
@@ -46,6 +48,12 @@ class EventHost:
         files = binding_for(job).get("files",{})
         return lambda key: ticket_links.file(q,files[key]["path"]).read_bytes()
 
+    def _context(self, q, row, job, brief):
+        if (self.defer_refill and brief is None and q.project.cfg.get("research_intake_v1")
+                and (row.get("ticket_study") or row["role"]=="inspection")):
+            return ticket_context(job)
+        return context(job, brief)
+
     def prepare_context(self, job, brief, *, read=None):
         """Resolve missing fields before explicit start. Re-project the actual start separately."""
         self._clear()
@@ -55,14 +63,13 @@ class EventHost:
         route = work_routes.pinned(q, row)
         need(self._allowed(route), "HOST_POLICY")
         j = inspection_flow.job(q,row) if row["role"]=="inspection" else q.job(row)
-        answer = context(j,brief)
+        answer = self._context(q, row, j, brief)
         target = {k:j[k] for k in ("job","issue","base","model_sha256")}
         if brief is None and answer["status"]=="ready" and read is None:
             read = self._reader(q,j)
         if answer["status"]=="ready" and answer["context"]["materials"] and not callable(read):
             answer = dict(status="needs_input",target=target,fields=["material_reader"])
         if answer["status"]=="ready":
-            from launcher.ticket_context import material
             for ref in answer["context"]["materials"]:
                 try:
                     material(answer, ref["id"], read)
@@ -120,9 +127,9 @@ class EventHost:
              and (start.get("run") is True or start.get("edit_ready") is True),
              "HOST_RUNNING_REQUIRED")
         j = inspection_flow.job(q,row) if row["role"]=="inspection" else q.job(row)
-        packet = context(j, brief)
+        packet = self._context(q, row, j, brief)
         if packet["status"]=="ready":
-            need(packet==context(start["job"],brief), "HOST_START_CHANGED")
+            need(packet==self._context(q, row, start["job"], brief), "HOST_START_CHANGED")
         if brief is None and packet["status"]=="ready":
             if row.get("basis")!=q.basis:
                 packet = dict(status="needs_input",fields=["model_basis"])
@@ -276,7 +283,7 @@ class EventHost:
                     if approve_review(key,approval) is not True:
                         continue
                 done = self._handle(event,origin,approved=approval)
-            elif (job in offers and row["role"]=="worker" and row.get("ticket_study")
+            elif (not self.defer_refill and job in offers and row["role"]=="worker" and row.get("ticket_study")
                   and offers[job]["status"]!="policy_hold"):
                 confirmed = never_dispatched is not None and never_dispatched(offers[job]) is True
                 admission = self.admit(offers[job],never_dispatched=confirmed)
@@ -289,22 +296,35 @@ class EventHost:
                 return done
             completed.append(done)
             origin = None
-        if not completed and self.dispatch["max_steps"] and (q.outbox_status.get("publishing") or
-                              any(work_routes.choose(q,o,self.dispatch) for o in q.eligible)):
-            # No entry per idle interval. Only a possible mutation needs a fence.
-            event = dict(version="host-event.v1",project=self.project,id="tick-"+secrets.token_hex(16),
-                         type="poll",body={})
-            done = self._handle(event,origin)
-            if done.get("reconcile"):
+        if not completed and not self.defer_refill:
+            done = self.refill_once(q, tip)
+            if done and done.get("reconcile"):
                 return done
-            # Internal polls have no external delivery ID to replay.
-            self.db.execute("DELETE FROM events WHERE project=? AND id=? AND result IS NOT NULL",
-                            (self.project,event["id"]))
-            origin = None
+            if done:
+                origin = None
         return dict(completed=completed, pending=self._offers(q) if origin else self.pending(),
                     provider_invoked=False,launch=False,run=False)
 
-    def run(self, read_result, wait, *, interval=2.0, never_dispatched=None, changes=None, approve_review=None):
+    def refill_once(self, q, tip, *, roles=None, selection=None):
+        """At most one new claim, under a subset of the host's own policy."""
+        self._clear()
+        policy = self.dispatch
+        if roles is not None:
+            policy = policy | dict(durable_actors=[], native_roles=[
+                role for role in policy["native_roles"] if role in roles])
+        if not policy["max_steps"] or not (q.outbox_status.get("publishing") or
+                                           any(work_routes.choose(q,o,policy) for o in q.eligible)):
+            return None
+        event = dict(version="host-event.v1",project=self.project,id="tick-"+secrets.token_hex(16),
+                     type="poll",body={})
+        done = self._handle(event,(q,tip),poll_policy=policy,selection=selection)
+        if not done.get("reconcile"):
+            self.db.execute("DELETE FROM events WHERE project=? AND id=? AND result IS NOT NULL",
+                            (self.project,event["id"]))
+        return done
+
+    def run(self, read_result, wait, *, interval=2.0, never_dispatched=None, changes=None,
+            approve_review=None, recheck=None):
         """Yield offers to the trusted host. Its wait returns true to stop."""
         need(type(interval) in (float,int) and 0 < interval <= 3600,"HOST_POLL_INTERVAL")
         revision = None
@@ -315,7 +335,7 @@ class EventHost:
             current,backoff = changes(self.project,revision) if changes else (None,0)
             need(current is None or type(current) is str and current, "HOST_CHANGE_CURSOR")
             need(type(backoff) in (int,float) and 0 <= backoff < float("inf"), "HOST_RETRY_AFTER")
-            if backoff or current is not None and revision==current:
+            if backoff or (current is not None and revision==current and not (recheck and recheck())):
                 result = dict(skipped="backoff" if backoff else "unchanged",run=False,launch=False)
             else:
                 result = self.poll_once(read_result,never_dispatched=never_dispatched,approve_review=approve_review)
@@ -328,7 +348,8 @@ class EventHost:
         """Trusted host events only. Never accept free-form worker commands."""
         return self._handle(event)
 
-    def _handle(self, event, origin=None, *, approved=None, research_clearance=None, study_check=None):
+    def _handle(self, event, origin=None, *, approved=None, research_clearance=None, study_check=None,
+                poll_policy=None, selection=None):
         need(type(event) is dict and set(event) == {"version","project","id","type","body"}
              and event["version"] == "host-event.v1" and event["project"] == self.project
              and durable.ident(event["id"]) and type(event["body"]) is dict, "HOST_EVENT")
@@ -360,6 +381,8 @@ class EventHost:
             elif kind in ("terminal","input-fail"):
                 need("dispatch" not in body, "HOST_POLICY")
                 policy = self.dispatch
+                if self.defer_refill:
+                    policy = policy | {"max_steps":0}
                 if approved is not None:
                     need(kind=="terminal" and approved==sha(data(body)), "HOST_REVIEW_BINDING")
                     policy = policy | {"allow_review_pass":True}
@@ -439,11 +462,13 @@ class EventHost:
             reply["seq"] = result["seq"]
         if kind in ("finding","durable-finding") and result.get("replayed"):
             reply["reason"] = "finding_already_registered"
+        elif self.defer_refill and kind not in ("poll","terminal","input-fail"):
+            reply["reason"] = "refill_deferred"
         else:
             if kind not in ("terminal","input-fail"):
                 if kind != "poll":
                     tip = self.session.last_tip(q.project)
-                step = completion.reserve_next(self.session, self.dispatch, tip)
+                step = completion.reserve_next(self.session, poll_policy or self.dispatch, tip, selection=selection)
             reply["reason"] = step["reason"]
             if step.get("reconcile"):
                 return reply | {"reconcile":True}

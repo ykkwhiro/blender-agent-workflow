@@ -89,3 +89,68 @@ Run PYTHONPATH=.:tests python3 -B tests/work_routes_test.py in the source
 root. Run PYTHONPATH=.:tests python3 -B tests/local_assignment_test.py
 for assigned-job recovery and the local command host. Both suites use
 temporary local fixtures and never invoke an AI provider.
+
+## Five workers for ticket intake
+
+The preset in `config/five-workers.json` names five logical actors. Each actor
+can hold one assignment. The existing project capacity, backlog and resource
+locks continue to limit concurrency. Research and planning share the research
+capacity. Set that capacity to at least two if both should run on different
+tickets at the same time, subject to the project limits.
+
+| Assignment | Default actor | Registered role | Output |
+| --- | --- | --- | --- |
+| Issue | issue-1 | inspection | Findings for an inspection with registered inputs |
+| Research | research-1 | research | Sources and findings, or hold |
+| Plan | plan-1 | research | Method, scope, operations and acceptance criteria, or hold |
+| Edit | edit-1 | worker | Candidate and verification evidence |
+| Independent review | review-1 | review | Verdict, with separate approval required for a pass |
+
+For new ticket intake, the queue reports `ticket_progress` with separate
+stage and status fields. Registration limits on the two research actors use
+`"stages": ["research"]` and `"stages": ["plan"]`. A registration without
+that field can cover both stages, but the researcher cannot decide the plan
+for the same ticket. Invalid stage registrations stay unavailable.
+
+Use the real native actor names in a private copy of the preset. Build a new
+configuration from an existing component project with workflow and quality
+policies. The command writes a new private file and leaves the input intact.
+The generated roster replaces the route table in that copy. Reconcile old
+assignments before switching configurations. The command provisions no accounts,
+sessions, schedules, or external workers.
+
+```sh
+python3 -m launcher.five_workers --config PROJECT.json --actors ACTORS.json --output FIVE.json
+python3 -m launcher.work_cycle --live --config FIVE.json --journal PRIVATE.sqlite
+```
+
+The second command needs a trusted `blender_workflow.host` entry point named
+`native` with the existing Work port methods. Use one writer per project and
+keep its private journal across restarts. The process polls until its host
+requests a stop. With `--once` it performs one pass. A supervisor may restart
+a stopped writer. The writer itself handles completion and refill.
+
+- The adapter implements `open_fresh_context(project, actor, job)` and returns
+  a mapping containing the same job, `fresh=True` and a unique `context_id`.
+  It must create an empty conversation without history, shared memory or access
+  to previous workspaces. The stable actor identifies a route. Each assignment
+  gets its own conversation and staged directory. Only the staged folder is
+  exposed to the role. The host passes `context_id` as a keyword argument to
+  `dispatch_once` and requires the receipt to echo it alongside contract and turn.
+  A missing method prevents new reservations. An unconfirmed or reused context
+  blocks delivery. The journal retains a fingerprint to detect reuse across jobs.
+- An optional adapter map `ticket_stages` can further restrict actors. An optional
+  `pick_ticket(actor, refs)` sees only issue IDs and stage names. It returns one
+  listed issue ID as a string or declines with None. The default worker takes
+  the first eligible item. The writer rechecks the choice before reserving it.
+- The runtime checks fresh inventory before starting more work. A missing or
+  uncertain start blocks additional starts in that role. It cannot trigger
+  redelivery. A verified terminal releases the worker for another assignment.
+  A review pass still requires approval for the exact submitted result.
+
+Run the offline checks from the repository root. They use temporary stores,
+a simulated provider and simulated Blender results. No live adapter is needed.
+
+```sh
+PYTHONPATH=tests:. python3 -B -m unittest five_workers_test five_worker_cycle_test ticket_cycle_test ticket_pipeline_test ticket_resolution_test ticket_scope_test tickets_test work_cycle_queue_test work_runtime_test host_reliability_test
+```
