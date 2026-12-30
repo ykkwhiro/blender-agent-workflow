@@ -475,7 +475,7 @@ def evidence_current(receipts,index):
 
 def _proof_version():
     return sha(b"".join((Path(__file__).parent/f).read_bytes()
-                         for f in ("same_ref.py","ledger.py","promotion.py","durable.py","project.py","issue_store.py","api.py","producer_session.py",
+                         for f in ("inspection_inputs.py","same_ref.py","ledger.py","promotion.py","durable.py","project.py","issue_store.py","api.py","producer_session.py",
                                    "history_cache.py","dispatch.py","inspection_flow.py","control.py")))
 _PROOF_VERSION=_proof_version()
 
@@ -496,7 +496,7 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
     # removing the last runtime record must not disable its proof.
     if drained:migration_records(board,board)
     p=reader.project
-    from . import same_ref
+    from . import same_ref, inspection_inputs
     if _source_ref is None:
         same_ref.current(p,tip,board,issues)
     # A normal v3 cache authenticates durable endpoints only. It cannot
@@ -546,6 +546,7 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
             if expected_parent is not None:need(parent==expected_parent,"DURABLE_POST_CAS_PARENT")
         else:
             same_ref.edge(p,rev,cur,visited[-2][0],child)
+            inspection_inputs.edge(p,cur,child)
             if 4 in (child["version"], cur["version"]):
                 from .ledger import edge
                 edge(p, rev, cur, child, issues)
@@ -660,6 +661,9 @@ def verify_migration_history(reader, snapshot, *, drained=True, expected_parent=
                 source_history_reads+=prior["history_reads"];origin_ref_reads+=prior["origin_ref_reads"]
                 origin_refs.add((source_ref,source))
                 return finish(prior["root"],sha(data(["component-origin-v1",source,prior["chain_sha"]])))
+            # A separate-ref origin above recursively proves the registration
+            # on the source ref and pins its exact events. A native root cannot.
+            need(not inspection_inputs.selected(cur),"INSPECTION_INPUT_UNANCHORED")
             need(not cur.get("durable_runtime_v1") and cur["seq"] in (0,1),"DURABLE_HISTORY_TRUNCATED")
             return finish(rev,sha(data(["durable-history-root",rev])))
         expected,seq,child=parent,seq-1,cur

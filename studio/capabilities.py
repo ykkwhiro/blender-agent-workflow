@@ -163,6 +163,9 @@ def describe(project):
             early_release="static typed mesh vertices with verified replay only",
             remote_metadata_writer=False, final_adoption=False)
     if project.workflow:
+        out["capabilities"]["additional_inspection"] = dict(
+            status="available",entry="register-inspection",model_edit=False,
+            fields=["basis","perspective","inputs"],input_directory="inspection-inputs-v1")
         out["capabilities"]["incremental_findings"] = dict(
             status="available", entry="report-finding", repair="reconcile-finding",
             provider_requires="trusted active inspection adapter", model_edit=False)

@@ -73,6 +73,71 @@ Unknown, duplicate, empty and edit-capable role values are rejected.
 
 See [DIRECT_WORKER.md](DIRECT_WORKER.md) for the grantless worker planning, native host continuation, dynamic reservation and optional specialist research flow.
 
+### Additional inspections on a confirmed basis
+
+Use `register-inspection` from the trusted host when an existing workflow
+has a new reference, motion or test condition. Read `basis` from `queue` on
+an initialized v3 or v4 state ref. Select one configured perspective. Keep
+the input files under `model.root/inspection-inputs-v1/` in the private
+model store, with immutable names. Use relative paths and the SHA-256 of
+each regular file. Symlinks and paths outside this directory are rejected.
+The following template uses placeholders for the current basis and file hash.
+
+```json
+{
+  "basis": {
+    "branch": "<current branch>",
+    "commit": "<current commit>",
+    "model_sha256": "<current model SHA-256>"
+  },
+  "perspective": "overall",
+  "inputs": {
+    "version": "v1",
+    "assets": [
+      {"kind": "motion", "path": "clips/landing-v1.fbx", "sha256": "<file SHA-256>"}
+    ],
+    "conditions": "Inspect the contact interval, frames 31 to 42."
+  }
+}
+```
+
+```sh
+python -m studio.dispatch register-inspection --live --config PROJECT.json < inspection.json
+```
+
+The live producer session accepts the same object as the payload of
+`register-inspection`. Registration checks the current model, verifies
+each file and appends a single waiting event. It does not launch a worker,
+change the model, reopen completed inspections or create findings.
+The response includes `event`, `inputs_sha256`, `state` and `replayed`.
+On a competing writer or uncertain result, read the queue and compare the
+confirmed basis and event before submitting the same request again.
+
+Use an explicit version string of 1–64 letters, digits, dots, underscores
+or hyphens. Assets accept `reference`, `motion` and `condition` (up to 64).
+For conditions alone supply an empty assets list and nonempty text.
+Conditions are at most 4096 characters and may be empty when files are supplied.
+A new version, changed content digest, asset kind or changed conditions
+defines a different inspection. Changing only file order or names reuses
+the original event and its original paths. Replaying the same request never
+reopens a held or completed event. Preserve the original files until completion.
+
+Normal dispatch and capacity rules apply. The read-only inspection job carries
+the exact input manifest and digest. Make those files available in the
+inspector's isolated read-only workspace. Registration neither downloads
+assets nor sends them to a provider. Missing or changed bytes prevent use.
+Restore the pinned files before retrying a held event through the normal
+inspection retry command. A changed input set needs a new registration.
+A later model promotion still creates the normal inspection cohort. Extra
+input sets are scheduled only on explicit request for that basis.
+
+Report each observed finding immediately with `report-finding`. Preserve
+the clip or reference identifier and relevant conditions in the finding's
+reference text. If there are no findings, finish with an empty list.
+A different input event may reveal the same problem. The usual screen
+can link that new finding to its existing canonical ticket without
+screening that ticket again.
+
 ### Incremental findings
 
 While an inspection is running, its trusted host can send

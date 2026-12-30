@@ -5,6 +5,7 @@ from datetime import UTC,datetime
 import re,secrets
 from .api import data,sha,need
 from .intake import text
+from . import inspection_inputs
 
 def event_key(basis,perspective):
     return sha(data([basis,perspective]))
@@ -24,7 +25,7 @@ def validate(q):
     events=q.board.get("inspection_events",{})
     need(isinstance(events,dict),"INSPECTION_EVENTS")
     for k,r in events.items():
-        need(k==r["event"]==event_key(r["basis"],r["perspective"]) and r["perspective"] in q.project.workflow["perspectives"],"INSPECTION_IDENTITY")
+        need(k==r["event"]==inspection_inputs.record_key(r) and r["perspective"] in q.project.workflow["perspectives"],"INSPECTION_IDENTITY")
         need(r["state"] in ("waiting","assigned","running","publishing","complete","held"),"INSPECTION_STATE")
         need(r["role"]=="inspection" and r["issue"]=="inspection:"+k,"INSPECTION_IDENTITY")
         q.model.validate(r["basis"])
@@ -36,6 +37,7 @@ def validate(q):
                  and re.fullmatch("[a-f0-9]{40}",r.get("inception_commit",""))
                  and len(set(r["inspection_commits"].values())) == 3
                  and all(re.fullmatch("[a-f0-9]{40}", ref) for ref in r["inspection_commits"].values())
+                 and "inputs" not in r and "inputs" not in target
                  and target["perspective"] == r["perspective"] and target["basis"] != r["basis"]
                  and target["seq"] < r["seq"] <= q.board["seq"]
                  and r.get("inspection_spec") == inspection_spec(q.project)
@@ -200,7 +202,8 @@ def _prove(q, old_keys, targets):
                 for key in cohort:
                     origins[key] = child_rev
             else:
-                need(events.keys() == child["inspection_events"].keys()
+                need((events.keys() == child["inspection_events"].keys()
+                      or inspection_inputs.edge(q.project,board,child))
                      and board.get("basis_updated_at") == child.get("basis_updated_at"),
                      "INSPECTION_EVENT_GAP")
         # Walking backwards, a key can disappear only on its installation
@@ -302,7 +305,9 @@ def job(q,r):
     return dict(job=r["job"],role="inspection",issue=r["issue"],event=r["event"],perspective=r["perspective"],
                 base=r["basis"]["commit"],basis=r["basis"],base_branch=r["basis"]["branch"],
                 model_sha256=r["basis"]["model_sha256"],allow_edit=False,
-                finish_fields=["findings"],model_edits_require_grant=True)
+                finish_fields=["findings"],model_edits_require_grant=True) | (
+                    dict(inputs=r["inputs"],inputs_sha256=r["inputs_sha256"],
+                         input_directory=inspection_inputs.DIRECTORY) if "inputs" in r else {})
 
 def commit(q,r,reply):
     q.board["seq"]+=1;q.board["transition"]=secrets.token_hex(16)
@@ -315,10 +320,17 @@ def commit(q,r,reply):
 def claim(q,r):
     need(r["findings"] == [], "INSPECTION_PENDING_FINDINGS")
     q.store.model.verify_source(q.store.api,r["basis"])
+    if "inputs" in r:
+        try:inspection_inputs.verify_files(q,r)
+        except ValueError:
+            r.update(state="held",reason="INSPECTION_INPUT_CHANGED")
+            return commit(q,r,dict(poll=True,event=r["event"],reason=r["reason"]))
     r.update(state="assigned",job=secrets.token_hex(16),thread=None)
     return commit(q,r,dict(launch=True,job=job(q,r)))
 
 def callback(q,r,cmd,x):
+    if cmd in ("start","resume","check","report-finding","finish"):
+        inspection_inputs.verify_files(q,r)
     if cmd=="start":
         need(r["state"]=="assigned","ALREADY_STARTED")
         from .dispatch import token
@@ -474,6 +486,7 @@ def retry(q,event,x):
     need(x.get("seq")==r.get("seq") and x.get("sender_stopped") is True,"INSPECTION_RETRY_CONFIRM")
     need("superseded_by" not in r,"INSPECTION_SUPERSEDED")
     if r["state"]=="held":
+        inspection_inputs.verify_files(q,r)
         r.update(state="waiting",findings=[],thread=None,reason=text(x["reason"]))
     else:
         need(r["state"]=="publishing" and x.get("confirmed_no_issue_created") is True,"INSPECTION_RETRY_CONFIRM")

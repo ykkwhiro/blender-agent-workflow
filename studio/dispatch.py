@@ -42,6 +42,7 @@ ACTIONS = [
     "retry",
     "repair",
     "repair-created",
+    "register-inspection",
     "report-finding",
     "reconcile-finding",
     "reconcile-promotion",
@@ -834,6 +835,9 @@ class Queue:
             return {"repaired": True, "seq": b["seq"], "launch": False, "run": False}
         need(not self.legacy, "MIGRATION_REQUIRED")
         need(not self.missing, "PENDING_COMMENT")
+        if cmd=="register-inspection":
+            from .inspection_inputs import register
+            return register(self,x)
         if cmd in ("quality-render","quality-ready"):
             need(not self.research_only,"RESEARCH_ONLY")
             return self.quality_action(cmd,x)
@@ -867,6 +871,9 @@ class Queue:
                 return self.status(allowed_roles)
             o = option if selection else eligible[0]
             if o["role"]=="inspection":
+                # Check the committed tip before consuming the outbox preference.
+                if "inputs" in self.inspections[o["event"]]:
+                    durable.verify_migration_history(self.store,(self.rev,self.board,self.issues),drained=False)
                 maintenance = inspection_flow.supersede(self, o["event"])
                 if maintenance:
                     return maintenance
@@ -1425,11 +1432,13 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
     if action in ("report-finding","reconcile-finding") or (action=="durable-callback" and payload.get("operation")=="report-finding"):
         # Stream writes authenticate their own two CAS edges around Issue POST.
         return out
-    lifecycle={"migrate-ledger","reconcile-promotion","start","finish","extend","prepare-worker","fail","release","resume","retry","durable-start",
+    lifecycle={"register-inspection","migrate-ledger","reconcile-promotion","start","finish","extend","prepare-worker","fail","release","resume","retry","durable-start",
                "durable-observe","durable-callback","migrate","rollback"}
     retry_claimed=(action in ("tick","claim-ready") and bool(out.get("launch") or out.get("quality_pending"))
                    and (queue.rows.get(out.get("issue"),{}).get("screen_retry_proof") is not None or out.get("screen_proof_bound") is True))
-    claimed=retry_claimed or (confirm_claim and action in ("tick","claim-ready") and bool(out.get("launch") or out.get("quality_pending")))
+    input_claimed=(action=="tick" and out.get("launch") and isinstance(out.get("job"),dict)
+                   and out["job"].get("role")=="inspection" and "inputs" in out["job"])
+    claimed=input_claimed or retry_claimed or (confirm_claim and action in ("tick","claim-ready") and bool(out.get("launch") or out.get("quality_pending")))
     if (not ledger_mode and action not in lifecycle and not claimed) or queue.board["seq"]==old_seq:return out
     pre_stats=getattr(store,"_proof_stats",None)
     pre_anchor=getattr(store,"_proof_candidate",None)
@@ -1438,6 +1447,11 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
     post_rev=None
     try:
         post=Queue(store,research_only=queue.research_only);post_rev=post.rev
+        if action=="register-inspection":
+            from .inspection_inputs import verify_files
+            need(post.rev==queue._published_rev,"INSPECTION_INPUT_REF")
+            post.model.verify_source(post.store.api,post.basis)
+            verify_files(post,post.inspections[out["event"]])
         if hasattr(queue,"_publication_store"):
             need(post.rev==queue._published_rev,"PROMOTION_COMMIT_MISMATCH")
         need(post.rev is not None and post.rev!=old_rev and data(post.board)==data(queue.board)
@@ -1459,6 +1473,10 @@ def verified_handle(queue,action,payload,*,confirm_claim=False):
         durable.verify_migration_history(store,(post.rev,post.board,post.issues),
                                         drained=False,expected_parent=old_rev)
         verify_launch_pointers(queue,post,action,payload,out,prior)
+        if ((out.get("launch") or out.get("run")) and isinstance(out.get("job"),dict)
+                and out["job"].get("role")=="inspection"):
+            from .inspection_inputs import verify_files
+            verify_files(post,post.inspections[out["job"]["event"]])
         if claimed:
             row=post.active_rows.get(out.get("job_id"))
             need(row and row["state"]=="assigned" and row["seq"]==out.get("seq"),"COMPLETION_CLAIM_READBACK")

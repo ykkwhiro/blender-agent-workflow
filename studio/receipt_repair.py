@@ -50,7 +50,7 @@ def canonical_root(q,b):
 
 def history_schema(q,b):
     """Never infer absence from a malformed ancestor board."""
-    from .inspection_flow import event_key
+    from .inspection_inputs import record_key
     need(type(b) is dict and b.get("version") in (3,4) and type(b.get("seq")) is int and b["seq"]>=0
          and type(b.get("project")) is str and re.fullmatch("[a-f0-9]{64}",b["project"])
          and type(b.get("active")) is dict and type(b.get("heads")) is dict
@@ -76,7 +76,7 @@ def history_schema(q,b):
     ids=set();numbers=set()
     for k,e in b["inspection_events"].items():
         need(type(e) is dict and e["role"]=="inspection" and e["issue"]=="inspection:"+k
-             and e["event"]==k==event_key(e["basis"],e["perspective"]) and
+             and e["event"]==k==record_key(e) and
              e["perspective"] in q.project.workflow["perspectives"] and
              e["state"] in ("waiting","assigned","running","held","publishing","complete")
              and type(e["findings"]) is list,"REPAIR_HISTORY_SCHEMA")

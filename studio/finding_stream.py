@@ -1,7 +1,7 @@
 """Immediate inspection intake. A running inspection's start receipt stays immutable."""
 import secrets
 
-from . import durable, inspection_flow
+from . import durable, inspection_flow, inspection_inputs
 from .api import data, need
 from .receipt_repair import content
 
@@ -82,6 +82,9 @@ def submit(q, r, x):
     rows[fid] = dict(f, state="posting")
     confirmed = intent(q)
     need(not inspection_flow.markers(confirmed, f), "STREAM_RECONCILE")
+    # Recheck the supplied input bytes between the durable intent and POST.
+    # A changed file leaves the normal explicit reconciliation path intact.
+    inspection_inputs.verify_files(confirmed,confirmed.inspections[event])
     # Only the owner of the fresh CAS may send once. A timeout must be reconciled.
     n = q.store.create_issue(f["title"], f["body"])
     post = Queue(q.store)

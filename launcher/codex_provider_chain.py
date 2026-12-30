@@ -121,7 +121,8 @@ def current_intent(session,c,launch):
                 from studio import screen_retry
                 need(screen_retry.cached_valid(q,n,row),"PROVIDER_CURRENT_SCREEN_PROOF_INVALID")
         if c["role"]=="inspection":
-            from studio import inspection_flow
+            from studio import inspection_flow, inspection_inputs
+            inspection_inputs.verify_files(q,row)
             expected=inspection_flow.job(q,row)
         else:
             expected=q.job(row)
