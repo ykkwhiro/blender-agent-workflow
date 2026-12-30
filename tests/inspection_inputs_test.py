@@ -10,6 +10,7 @@ from studio.api import data, sha, jsonfile, digest
 from durable_cli_test import DurableCLI
 from workflow_test import Workflow
 from direct_worker_test import Mixin
+from work_routes_test import routes
 from dispatch_delta import ROOT
 
 
@@ -25,6 +26,20 @@ class Additional(Workflow):
             assets=[dict(kind="motion",path=self.file.name,sha256=sha(self.file.read_bytes()))]))
         self.finding=dict(title="Fixture landing",problem="Fixture symptom VIEW_A",
                           reference="Fixture clip, frame 3",priority="高")
+
+        self.register_actors()
+
+    def register_actors(self, inspector="initial", screen="screen1"):
+        # Explicit test registrations only. Keep the seed and follow-up actors distinct.
+        cfg=jsonfile(self.config)
+        inspection=routes(self.project, actor=inspector)
+        if inspector=="durable-inspection":
+            inspection=routes(self.project, actor=inspector, mode="durable", thread="fixture-chat-inspection")
+        cfg["work_routes_v1"]=(inspection | routes(self.project,"screen",screen)
+                               | routes(self.project,"research","old-research")
+                               | routes(self.project,"worker","planner-check")
+                               | routes(self.project,"review","reviewer"))
+        self.config.write_bytes(data(cfg))
 
     def close_seed(self):
         a=self.claim_role("inspection")
@@ -51,7 +66,8 @@ class Additional(Workflow):
         self.assertEqual(after["seq"],self.cmd("queue")["seq"])
 
 
-    def start_extra(self):
+    def start_extra(self, screen="screen1"):
+        self.register_actors("supplement", screen)
         claim=self.claim_role("inspection")
         self.assertEqual(claim["job"]["inputs"],self.request["inputs"])
         self.assertFalse(claim["job"]["allow_edit"])
@@ -75,7 +91,7 @@ class Additional(Workflow):
         before=self.cmd("queue")
         old_db=jsonfile(self.root/"db")["issues"][old]
         event=self.register()["event"]
-        who=self.start_extra()
+        who=self.start_extra("screen2")
         self.assertTrue(self.register()["replayed"])
         f=self.finding|dict(title="Another fixture",problem="Independent symptom VIEW_A")
         receipt=self.cmd("report-finding",who|dict(finding=f))
@@ -241,6 +257,7 @@ class DurableInput(Additional,DurableCLI):
     def test_durable(self):
         self.close_seed()
         self.register()
+        self.register_actors("durable-inspection")
         a=self.claim_role("inspection")
         i,grant=self.launch(a,"durable-inspection")
         self.assertIsNone(grant)

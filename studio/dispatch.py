@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from . import plan_inputs, basis, controller, screening, inspection_flow, durable, research_guard, screen_retry, direct_worker
+from . import work_routes, plan_inputs, basis, controller, screening, inspection_flow, durable, research_guard, screen_retry, direct_worker
 from .api import data, need, sha, unique
 from .intake import text
 from .issue_store import GitHub, encode, read_records
@@ -183,7 +183,8 @@ class Queue:
                 if k.startswith("block:Mesh:") and any(x.startswith("point:mesh-point:"+k[len("block:Mesh:"):] + ":") for x in points):return True
         return False
     def dyn(self):return self.store.dynamic()
-    def __init__(self, store, research_only=False):
+    def __init__(self, store, research_only=False, *, local_host=False):
+        self.local_host = local_host
         self.store = store
         self.project = project = getattr(store, "project", DEFAULT)
         self.model = getattr(store, "model", basis.ModelBasis(project))
@@ -341,7 +342,7 @@ class Queue:
             # opening another screen; downstream research gets next chance.
             depth={"review":0,"worker":1,"research":2,"screen":3,"inspection":4}
             self.eligible.sort(key=lambda o:depth[o["role"]])
-
+        work_routes.admit(self)
 
     def research(self, n, cohort=None):
         d = self.info[n]
@@ -509,6 +510,7 @@ class Queue:
     def _status(self, allowed_roles=None):
         eligible = self.eligible if allowed_roles is None else [o for o in self.eligible if o["role"] in allowed_roles]
         blocked = self.legacy or self.missing or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered")
+        waiting = [o for o in self.route_waiting if allowed_roles is None or o["role"] in allowed_roles]
         jobs = []
         effective=promotion.effective_basis(self)
         quality_rows=[r for r in self.rows.values() if r.get("quality_receipt")
@@ -546,7 +548,8 @@ class Queue:
             "active": jobs[0] if len(jobs) == 1 else None,
             "active_jobs": jobs,
             "status": "needs_repair" if self.missing or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered") else "migration_required" if self.legacy
-                      else "available" if eligible else "busy" if jobs else "idle",
+                      else "available" if eligible else "waiting_for_work_route" if waiting else "busy" if jobs else "idle",
+            **({"waiting_for_work_route":waiting} if waiting else {}),
             "next": None if blocked or not eligible else eligible[0],
             **({"allowed_roles": sorted(allowed_roles), "normal_next": None if blocked or not self.eligible else self.eligible[0]} if allowed_roles is not None else {}),
             "queue": self.options,
@@ -734,7 +737,7 @@ class Queue:
         # Caller cannot supply a receipt, file or chosen image. Read trusted private spool.
         r["quality_receipt"]=load(self.project,r["job"],self.basis,r["candidate"])
         r.pop("quality_pending",None)
-        return self.save(r,"quality_ready",{"launch":True,"job":self.job(r)})
+        return self.save(r,"quality_ready",{"launch":True,"job":self.job(r),"work_assignment":work_routes.pinned(self,r)})
 
     def select_ready(self, x):
         """Select one admitted worker without modifying the scheduler or other rows."""
@@ -754,6 +757,8 @@ class Queue:
         row = self.rows[n]
         need(row["state"] == "ready" and not row.get("quality_pending")
              and row.get("basis") == self.basis, "NOT_READY_WORKER")
+        if any(o["role"]=="worker" and o["issue"]==n for o in self.route_waiting):
+            return None, None
         for rank, option in enumerate(self.eligible, 1):
             if option["role"] == "worker" and option["issue"] == n:
                 first = self.eligible[0]
@@ -778,6 +783,7 @@ class Queue:
              or (cmd=="repair" and self.missing and self.board["version"]==3), "PROMOTION_RECONCILE_REQUIRED")
         if cmd in durable.ACTIONS:return durable.handle(self,cmd,x)
         durable.guard(self,cmd,x)
+        pinned_route = work_routes.check(self,cmd,x)
         allowed_roles = None
         if "allowed_roles" in x:
             roles = x["allowed_roles"]
@@ -848,13 +854,14 @@ class Queue:
                  and not any(f.get("state") == "posting" for e in self.inspections.values()
                              for f in e["findings"]), "OUTBOX_PENDING")
             option, selection = self.select_ready(x)
+            if option is None:return self.status({"worker"})
         if self.project.workflow and not self.research_only:
             if cmd=="reconcile-finding":
                 from .finding_stream import reconcile
                 return reconcile(self, x)
             if cmd=="retry" and x.get("event") in self.inspections:return inspection_flow.retry(self,x["event"],x)
             if x.get("job") in self.active_rows and self.active_rows[x["job"]]["role"]=="inspection":
-                return inspection_flow.callback(self,self.active_rows[x["job"]],cmd,x)
+                return inspection_flow.callback(self,self.active_rows[x["job"]],cmd,x,pinned_route)
             if cmd in ("tick", "claim-ready"):
                 if self.outbox_status.get("completed_unregistered"):
                     need(cmd == "tick", "OUTBOX_PENDING")
@@ -870,6 +877,8 @@ class Queue:
             if not eligible:
                 return self.status(allowed_roles)
             o = option if selection else eligible[0]
+            route = work_routes.choose(self,o,getattr(self,"_work_policy",None))
+            need(route is not None,"WORK_ROUTE_UNAVAILABLE")
             if o["role"]=="inspection":
                 # Check the committed tip before consuming the outbox preference.
                 if "inputs" in self.inspections[o["event"]]:
@@ -896,7 +905,7 @@ class Queue:
                                      "direct_screen_invalid",{"poll":True})
                 self.verify_snapshot()
             if self.project.workflow and self.board.get("outbox_prefer_claim"):self.board["outbox_prefer_claim"]=False
-            if o["role"]=="inspection":return inspection_flow.claim(self,self.inspections[o["event"]])
+            if o["role"]=="inspection":return inspection_flow.claim(self,self.inspections[o["event"]],route)
             r = {} if o["role"] in ("research","screen") or o.get("planning") else old
             if (o["role"] in ("research","screen") or o.get("planning")) and self.project.workflow:
                 retry_reason=old.get("reason") if old.get("event")=="retry" else old.get("retry_reason")
@@ -908,7 +917,8 @@ class Queue:
                 prior_basis = old.get("basis") if old.get("plan") else old.get("prior_basis")
                 if prior_plan:
                     r.update(prior_plan=prior_plan, prior_basis=prior_basis)
-            r.update(issue=n, job=secrets.token_hex(16), role=o["role"], state="assigned",
+            r.update(work_route=work_routes.binding(route),
+                     issue=n, job=secrets.token_hex(16), role=o["role"], state="assigned",
                      thread=None, priority=o["priority"], base=self.basis["commit"],
                      basis=self.basis, source=self.info[n]["source"], released=False)
             if r["role"] == "review":
@@ -959,7 +969,7 @@ class Queue:
                     guard=research_guard.capture(self,r,comp)
                     if guard:r["research_guard"]=guard
                     r["research_inputs"]=plan_inputs.claim(self,r)
-            reply = self.quality_reply(r)
+            reply = self.quality_reply(r) | {"work_assignment":route}
             if o.get("planning"):reply["screen_proof_bound"]=True
             if selection:
                 r["selection"] = reply["selection"] = selection
@@ -1086,7 +1096,7 @@ class Queue:
                 if r["role"]=="review" and self.project.cfg.get("quality_v1"):
                     self.prepare_quality(r)
                 return self.save(
-                    r, "resume", self.quality_reply(r)|{"recovered":True}
+                    r, "resume", self.quality_reply(r)|{"recovered":True,"work_assignment":pinned_route}
                 )
             need(not r.get("quality_pending"),"QUALITY_CAPTURE_PENDING")
             need(
@@ -1527,7 +1537,11 @@ def main():
                    help="metadata-only research runner; no editing or approval commands")
     p.add_argument("--allow-role", action="append", metavar="ROLE",
                    help="temporary queue/tick admission allowlist; repeat for inspection, screen, research (never worker/review)")
+    p.add_argument("--local-host", action="store_true",
+                   help="restrict admission to explicitly configured local role actors")
     a = p.parse_args()
+    need(not a.local_host or a.action in ("queue","tick","start","resume","quality-render","quality-ready"),
+         "LOCAL_HOST_ACTION")
     need(a.allow_role is None or a.action in ("queue", "tick"), "ROLE_FILTER_ACTION")
     if a.action == "capabilities":
         return describe(load(a.config))
@@ -1541,7 +1555,7 @@ def main():
     need(type(x) == dict, "OBJECT_REQUIRED")
     if a.allow_role is not None: x = {"allowed_roles": a.allow_role}
     return verified_handle(Queue(GitHub(a.live and not readonly, load(a.config)),
-                  research_only=a.research_only),a.action,x)
+                  research_only=a.research_only,local_host=a.local_host),a.action,x)
 
 
 if __name__ == "__main__":

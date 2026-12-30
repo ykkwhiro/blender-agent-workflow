@@ -125,7 +125,7 @@ class Project:
         # Capacity tuning does not rewrite history; incompatible project/lock/model policies do.
         # Absolute local directory can differ on a metadata-only research runner.
         policy = {k: v for k, v in self.cfg.items() if k not in
-                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "durable_endpoints_v1", "migration_origins_v1", "direct_worker_v1"}}
+                  {"capacity", "total_limit", "ready_backlog", "v2_compatible", "quality_async_v1", "work_routes_v1", "local_host_actors_v1", "durable_endpoints_v1", "migration_origins_v1", "direct_worker_v1"}}
         policy["model"] = {k: v for k, v in self.model.items() if k != "root"}
         return sha(data(policy))
 

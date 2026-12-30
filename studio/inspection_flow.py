@@ -5,7 +5,7 @@ from datetime import UTC,datetime
 import re,secrets
 from .api import data,sha,need
 from .intake import text
-from . import inspection_inputs
+from . import inspection_inputs, work_routes
 
 def event_key(basis,perspective):
     return sha(data([basis,perspective]))
@@ -67,7 +67,8 @@ def _candidates(q):
                 or old["basis"]["commit"] == q.basis["commit"]):
             continue
         current = q.inspections.get(event_key(q.basis, old["perspective"]))
-        if (not current or set(current) != _PRISTINE | {"seq", "job", "thread"}
+        extra = {"work_route"} if current and work_routes.bound(current.get("work_route")) else set()
+        if (not current or set(current) != _PRISTINE | {"seq", "job", "thread"} | extra
                 or current["state"] != "complete" or current["basis"] != q.basis
                 or current["perspective"] != old["perspective"]
                 or type(current["seq"]) is not int or not 3 <= current["seq"] <= q.board["seq"]
@@ -155,10 +156,12 @@ def _root(q, board):
     first = assigned[0]
     need(first["seq"] == 1 and first["thread"] is None
          and re.fullmatch("[a-f0-9]{32}", first["job"]), "INSPECTION_ROOT_JOB")
+    if "work_route" in first:
+        need(work_routes.bound(first["work_route"]), "INSPECTION_ROOT_ROUTE")
     seed = dict(board, seq=0, inspection_events=events.copy())
     del seed["transition"]
     seed["inspection_events"][first["event"]] = dict(
-        {k:v for k,v in first.items() if k not in ("seq","thread","job")}, state="waiting")
+        {k:v for k,v in first.items() if k not in ("seq","thread","job","work_route")}, state="waiting")
     canonical_root(q, seed)
 
 
@@ -244,8 +247,12 @@ def _prove(q, old_keys, targets):
             previous = {"complete":"running", "running":"assigned", "assigned":"waiting"}
             need(state in previous and row["state"] == previous[state] and state not in proof[key],
                  "INSPECTION_ORDER")
+            claimed = row
+            if state=="assigned" and "work_route" in newer:
+                need(work_routes.bound(newer["work_route"]), "INSPECTION_ROUTE")
+                claimed = dict(row,work_route=newer["work_route"])
             need(type(newer["seq"]) is int and newer == dict(
-                     row, state=state, at=newer["at"], seq=seq+1, job=final["job"],
+                     claimed, state=state, at=newer["at"], seq=seq+1, job=final["job"],
                      thread=None if state == "assigned" else final["thread"])
                  and datetime.fromisoformat(row["at"]) <= datetime.fromisoformat(newer["at"]),
                  "INSPECTION_ACTOR")
@@ -317,7 +324,7 @@ def commit(q,r,reply):
     q.store.authorize();q.store.commit(q.rev,q.board)
     return dict(seq=r["seq"],job_id=r.get("job"),state=r["state"],launch=False,run=False)|reply
 
-def claim(q,r):
+def claim(q,r,route):
     need(r["findings"] == [], "INSPECTION_PENDING_FINDINGS")
     q.store.model.verify_source(q.store.api,r["basis"])
     if "inputs" in r:
@@ -325,10 +332,10 @@ def claim(q,r):
         except ValueError:
             r.update(state="held",reason="INSPECTION_INPUT_CHANGED")
             return commit(q,r,dict(poll=True,event=r["event"],reason=r["reason"]))
-    r.update(state="assigned",job=secrets.token_hex(16),thread=None)
-    return commit(q,r,dict(launch=True,job=job(q,r)))
+    r.update(state="assigned",job=secrets.token_hex(16),thread=None,work_route=work_routes.binding(route))
+    return commit(q,r,dict(launch=True,job=job(q,r),work_assignment=route))
 
-def callback(q,r,cmd,x):
+def callback(q,r,cmd,x,pinned_route):
     if cmd in ("start","resume","check","report-finding","finish"):
         inspection_inputs.verify_files(q,r)
     if cmd=="start":
@@ -342,7 +349,7 @@ def callback(q,r,cmd,x):
     if cmd=="resume":
         need(r["state"]=="assigned" and x["seq"]==r["seq"],"STALE_RESUME")
         r["job"]=secrets.token_hex(16)
-        return commit(q,r,dict(launch=True,job=job(q,r)))
+        return commit(q,r,dict(launch=True,job=job(q,r),work_assignment=pinned_route))
     if cmd=="release":
         need(r["state"]=="assigned" and x["seq"]==r["seq"],"STALE_RELEASE")
         r.update(state="held",reason=text(x["reason"]))

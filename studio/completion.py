@@ -6,7 +6,7 @@ output. No provider calls, new ledger, final adoption, or implicit retries.
 from datetime import datetime
 import subprocess
 from .api import data, need, sha
-from . import durable
+from . import durable, work_routes
 from .dispatch import PostCommitUnknown
 
 ACTIONS=("complete-and-dispatch","native-completion-contract")
@@ -77,7 +77,7 @@ def native_validate(q,x,p):
 def safe_result(x):
     # Intermediate claim/start proposals must never expose a launch flag or
     # a provider-consumable envelope. Only the final verified start may.
-    return {k:v for k,v in x.items() if k not in ("launch","run","durable_launch","job","grant")}|{"launch":False,"run":False}
+    return {k:v for k,v in x.items() if k not in ("launch","run","durable_launch","job","grant","work_assignment")}|{"launch":False,"run":False}
 
 
 def execute(session,action,x):
@@ -117,19 +117,24 @@ def execute(session,action,x):
         phase="dispatch"
         for _ in range(p["max_steps"]):
             q,tip=session.snapshot(expected=tip)
-            status=q.status();ds=durable.status(q);next_=status["next"]
+            status=q.status();next_=status["next"]
             if status["status"] in ("needs_repair","migration_required"):
                 return stop("queue_requires_reconciliation",reconcile=True)
-            endpoint=next((r for r in sorted(ds["endpoints"],key=lambda r:r["actor"])
-                           if next_ and r["role"]==next_["role"] and r["available"] and r["actor"] in p["durable_actors"]),None)
+            route=work_routes.choose(q,next_,p) if next_ else None
+            endpoint=route if route and route["mode"]=="durable" else None
             pending=q.outbox_status.get("publishing") and (q.outbox_status.get("posting") or not q.eligible or not q.board.get("outbox_prefer_claim"))
+            if not pending and not next_ and status.get("waiting_for_work_route"):
+                return stop("waiting_for_work_route",waiting_for_work_route=status["waiting_for_work_route"])
             if not pending and not next_:return stop("no_eligible_work")
-            if not pending and not endpoint and next_["role"] not in p["native_roles"]:return stop("next_role_has_no_authorized_endpoint",next_role=next_["role"])
+            if not pending and not route:return stop("next_role_has_no_authorized_endpoint",next_role=next_["role"])
             phase="claim" if not pending else "outbox"
             def verify_choice(current):
                 # Issue comments/titles can change without a state-ref CAS.
                 # Re-evaluate exact scheduler and publication input before
                 # making any new reservation. An unexpected role is not claimed.
+                current._work_policy=p
+                if not pending:
+                    need(work_routes.choose(current,next_,p)==route, "COMPLETION_ROUTE_CHANGED")
                 same = data(current.issues) == data(q.issues)
                 if q.board["version"] == 4 and not same and not pending and next_:
                     from .ledger import inputs
@@ -155,6 +160,9 @@ def execute(session,action,x):
             need(row and row["state"]=="assigned" and row["seq"]==tick["seq"] and next_ and row["role"]==next_["role"],"COMPLETION_CLAIM_MISMATCH")
             claim={"project":project.identity,"job":row["job"],"role":row["role"],"claim_seq":row["seq"],
                    "claim_receipt":durable.receipt(current,row),"description":current.job(row) if row["role"]!="inspection" else tick["job"]}
+            need(route and tick.get("work_assignment")==route and row.get("work_route")==work_routes.binding(route),
+                 "COMPLETION_ROUTE_MISMATCH")
+            claim["work_assignment"]=route
             out["claim"]=claim
             if row.get("quality_pending"):return stop("quality_capture_required",quality_render=True)
             if not endpoint:

@@ -28,6 +28,7 @@ class Origin(Additional):
         src["total_limit"]=sum(src["capacity"].values())
         self.config.write_bytes(data(src))
         self.project=Project(src)
+        self.register_actors()
         self.close_seed()
         event=self.register()["event"]
         proc=subprocess.run([sys.executable,"-m","studio.component_migration","--source",str(self.config),
@@ -52,6 +53,7 @@ class Origin(Additional):
 
 class Host(DurableInput):
     def test_inflight(self):
+        self.register_actors("seed-actor")
         initial=self.start_job(self.claim_role("inspection"),"seed-actor")
         req=dict(action="register-inspection",payload=self.request)
         with patch.dict(os.environ,self.env,clear=True):
@@ -64,6 +66,7 @@ class Host(DurableInput):
             self.assertEqual(q["active_jobs"][0]["job"],initial["job"])
             self.assertIsNone(q["next"])
         self.cmd("finish",initial|dict(findings=[]))
+        self.register_actors("durable-inspection")
         claim=self.claim_role("inspection")
         self.assertEqual(claim["job"]["event"],add["event"])
         start=self.cmd("durable-start",self.admission(claim,"durable-inspection"))
@@ -93,6 +96,7 @@ class Host(DurableInput):
         self.assertEqual(self.claim_role("screen")["job"]["issue"],n)
 
     def test_duplicate(self):
+        self.register_actors(screen="first")
         initial=self.start_job(self.claim_role("inspection"),"initial")
         n=self.cmd("report-finding",initial|dict(finding=self.finding))["created_issue"]
         self.cmd("finish",initial|dict(findings=[]))
@@ -100,7 +104,7 @@ class Host(DurableInput):
         self.cmd("finish",self.start_job(claim,"first")|dict(
             comparison=claim["job"]["comparison"],verdict="different",target=None,reason="new"))
         self.register()
-        actor=self.start_extra()
+        actor=self.start_extra("second")
         duplicate=self.cmd("report-finding",actor|dict(finding=self.finding))["created_issue"]
         self.cmd("finish",actor|dict(findings=[]))
         claim=self.claim_role("screen")

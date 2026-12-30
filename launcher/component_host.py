@@ -13,6 +13,7 @@ sys.path.insert(0,str(ROOT))
 from launcher.monitor_adapter import local_host_inventory
 from launcher.monitor_service import atomic_json
 from studio.project import load
+from studio.work_routes import local_actor
 def need(x,msg):
     if not x:raise ValueError(msg)
 def role_commands(path,project=None):
@@ -35,6 +36,8 @@ class Host:
             atomic_json(self.runtime_out,local_host_inventory(self,self.project,coverage=self.coverage,mode=mode,mode_reason=reason))
     def dispatch(self,action,payload=None):
         args=[sys.executable,"-m","studio.dispatch",action,"--config",self.config]
+        if action in ("queue","tick","start","resume","quality-ready"):
+            args.append("--local-host")
         if action not in ("queue","check","capabilities"):args+=["--live"]
         res=subprocess.run(args,cwd=ROOT,input=json.dumps(payload or {}),text=True,capture_output=True,timeout=300)
         out=json.loads(res.stdout)
@@ -53,7 +56,7 @@ class Host:
         atomic_json(folder/"input.json",{"job":key,"quality_pending":True})
         log=open(folder/"result.json","w+");err=open(folder/"stderr.txt","w+")
         try:
-            args=[sys.executable,"-m","studio.dispatch","quality-render","--config",self.config,"--live"]
+            args=[sys.executable,"-m","studio.dispatch","quality-render","--config",self.config,"--live","--local-host"]
             proc=subprocess.Popen(args,cwd=ROOT,stdin=subprocess.PIPE,stdout=log,stderr=err,text=True)
             proc.stdin.write(json.dumps({"job":key}));proc.stdin.close()
             self.capture_jobs[key]={"process":proc,"log":log,"err":err,"folder":folder}
@@ -77,9 +80,28 @@ class Host:
                 row["log"].close();row["err"].close()
                 if confirmed:shutil.rmtree(row["folder"])
 
+    def claim_actor(self, claim):
+        project = load(self.config)
+        need(project.identity == self.project.identity, "LOCAL_PROJECT_CHANGED")
+        if "local_host_actors_v1" not in project.cfg and "local_host_actors_v1" not in self.project.cfg:
+            # Legacy direct callers only. A rosterless --local-host tick cannot
+            # claim, and --local-host start cannot bind a generated name.
+            return "host-"+secrets.token_hex(12)
+        route = claim.get("work_assignment")
+        actor = route.get("actor") if type(route) is dict else None
+        registry = project.cfg.get("work_routes_v1")
+        entry = registry.get(actor) if type(registry) is dict and type(actor) is str else None
+        need(claim.get("job_id") == claim["job"]["job"] and claim.get("launch") is True
+             and claim.get("run") is False and type(entry) is dict and route == dict(entry, actor=actor)
+             and entry.get("project") == project.identity and entry.get("enabled") is True
+             and entry.get("role") == claim["job"]["role"] and entry.get("thread") == actor
+             and entry.get("mode") == "native" and local_actor(project, route),
+             "LOCAL_ASSIGNMENT_MISMATCH")
+        return actor
+
     def launch(self,claim,continuation=None):
         job=claim["job"];key=job["job"];role=job["role"]
-        actor=continuation["thread"] if continuation else "host-"+secrets.token_hex(12)
+        actor=continuation["thread"] if continuation is not None else self.claim_actor(claim)
         if continuation is None:
             started=self.dispatch("start",{"job":key,"thread":actor})
             need(started.get("run") is True,"START_NOT_CONFIRMED")
