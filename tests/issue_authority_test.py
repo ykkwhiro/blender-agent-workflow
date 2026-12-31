@@ -72,34 +72,63 @@ class TestIssueAuthority(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"DRAIN"):
             migration_plan(P,board|{"active":{"job":"1"}},rows)
 
-    def test_transition_recovers_without_duplicate_or_other_ticket_read(self):
+    def test_label_only_update_has_no_history_reads_or_writes(self):
         f=Fake([issue(1),issue(2)])
         a=IssueAuthority(f,"tester",serial_writer=True)
         f.fail_patch=True
         with self.assertRaises(OSError):
-            a.transition(1,"research-ready","research-running","claim-1",{"actor":"worker"})
+            a.set_stage(1,"research-ready","research-running")
         self.assertEqual(state(f.rows["1"])[0],"research-ready")
-        with self.assertRaisesRegex(ValueError,"RECOVERY_REQUIRED"):
-            a.transition(1,"research-ready","research-running","different",{"actor":"other"})
-        a.transition(1,"research-ready","research-running","claim-1",{"actor":"worker"})
-        a.transition(1,"research-ready","research-running","claim-1",{"actor":"worker"})
-        self.assertEqual(len(f.notes["1"]),1)
-        a.transition(1,"research-running","plan-ready","study-1",{"text":"研究結果"})
+        a.set_stage(1,"research-ready","research-running")
+        a.set_stage(1,"research-ready","research-running")
+        a.set_stage(1,"research-running","plan-ready")
         self.assertEqual(state(f.rows["1"])[0],"plan-ready")
-        self.assertEqual(len(f.notes["1"]),2)
-        self.assertTrue(all(x.startswith("issues/1") for x,_ in f.calls))
-        self.assertEqual(f.rows["2"]["comments"],0)
+        self.assertEqual(f.notes["1"],[])
+        self.assertEqual(f.notes["2"],[])
+        self.assertTrue(all(x == "issues/1" for x,_ in f.calls))
+        self.assertEqual({x["name"] for x in f.rows["1"]["labels"]},
+                         {"workflow:plan-ready","priority:medium","external"})
         with self.assertRaisesRegex(ValueError,"SINGLE_WRITER"):
-            IssueAuthority(f,"tester").transition(1,"plan-ready","plan-running","x",{})
+            IssueAuthority(f,"tester").set_stage(1,"plan-ready","plan-running")
 
     def test_ordinary_human_comment_is_not_state(self):
         f=Fake([issue(1)])
         f.notes["1"].append({"id":1,"user":{"login":"tester"},"body":"普通のコメント"})
         f.rows["1"]["comments"]=1
-        a=IssueAuthority(f,"tester",serial_writer=True)
-        a.transition(1,"research-ready","research-running","claim",{"actor":"a"})
+        # A past record cannot override a manually changed Issue label.
+        f.notes["1"].append({"id":2,"user":{"login":"tester"},"body":encode(
+            {"kind":"legacy","issue":"1","event":{"state":"held"}})})
+        f.rows["1"]["comments"]=2
+        a=IssueAuthority(f,"tester",serial_writer=True,worker_roles={"a":"plan"})
+        f.rows["1"]["labels"][0]["name"]="workflow:plan-ready"
+        packet=a.claim("a","plan-claim")
+        self.assertEqual(state(packet["issue"])[0],"plan-running")
         self.assertEqual(f.notes["1"][0]["body"],"普通のコメント")
+        self.assertEqual(decode(f.notes["1"][-1]["body"])["kind"],"claim")
+
+    def test_work_result_survives_failed_label_update_without_second_state(self):
+        f=Fake([issue(1),issue(2,priority="high",stage="plan-ready")])
+        workers={"a":"research","b":"plan"}
+        a=IssueAuthority(f,"tester",serial_writer=True,worker_roles=workers)
+        a.claim("a","claim")
+        f.fail_patch=True
+        with self.assertRaises(OSError):
+            a.finish("a",1,"result",{"text":"原文"})
         self.assertEqual(state(f.rows["1"])[0],"research-running")
+        # A new process needs only the current Issue labels and its own work
+        # records. No job ledger or previous process state is restored.
+        b=IssueAuthority(f,"tester",serial_writer=True,worker_roles=workers)
+        self.assertIsNone(b.choose("b"))
+        b.finish("a",1,"result",{"text":"原文"})
+        b.finish("a",1,"result",{"text":"原文"})
+        self.assertEqual(state(f.rows["1"])[0],"plan-ready")
+        self.assertEqual(len(f.notes["1"]),2)
+        for note in f.notes["1"]:
+            r=decode(note["body"])
+            self.assertNotIn("from",r)
+            self.assertNotIn("to",r)
+            self.assertNotIn("state",r)
+        self.assertEqual(b.claim("b","next")["issue"]["number"],2)
 
 
 class TestFilteredAssignment(unittest.TestCase):
@@ -118,7 +147,7 @@ class TestFilteredAssignment(unittest.TestCase):
         self.assertEqual(len(f.notes["15"]),1)
         self.assertEqual(len(f.notes["16"]),0)
         self.assertEqual(len(f.notes["7"]),0)
-        a.transition(15,"research-running","plan-ready","done",{"text":"research"})
+        a.finish("worker-one",15,"done",{"text":"research"})
         second=a.claim("worker-two","claim-two")
         self.assertEqual(second["issue"]["number"],16)
         return len(f.calls)

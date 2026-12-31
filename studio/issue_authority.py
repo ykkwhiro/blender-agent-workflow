@@ -1,13 +1,13 @@
 """Experimental issue-only storage. No queue.json dependency in normal reads.
 
-One authorized serial writer only. GitHub Issues has no transactional
-label/comment update; result comment is appended first, then its label
-transition is reconciled before the next dispatch. This adapter is not yet
-wired into the production Blender runner.
+One authorized serial writer only. The Issue workflow label is the sole
+current stage. Work comments contain outcomes and actor provenance, not a
+second current-stage record. This adapter is not yet wired into the
+production Blender runner.
 """
 from copy import deepcopy
 from urllib.parse import urlencode
-from .api import data, need, sha
+from .api import data, need
 from . import ledger
 
 STAGES = ("research-ready", "research-running", "plan-ready", "plan-running",
@@ -129,7 +129,7 @@ class IssueAuthority:
     """Read and advance a selected Issue using filtered API calls.
 
     Labels are the only current stage/priority. Comments are work history,
-    including transition receipts. No global job ledger is written. Serial
+    not a state machine or a second status record. No job ledger is written. Serial
     writer scope must be enforced by the caller/host, not by GitHub.
     """
     def __init__(self, client, owner, *, serial_writer=False, worker_roles=None):
@@ -181,74 +181,85 @@ class IssueAuthority:
             return None
         n = str(candidate["number"])
         before = role + "-ready"
-        self.transition(n, before, START[before], operation, {"actor": actor, "role": role})
+        # A claim comment records the attempted assignment, not the stage.
+        # Work is dispatched only after the Issue label update is confirmed.
+        self.record(n, "claim", operation, {"actor": actor, "role": role})
+        self.set_stage(n, before, START[before])
         issue, notes, _ = self.target(n)
-        # Only this Issue reaches the worker, never the filtered candidate list.
         return {"role": role, "issue": issue, "comments": notes}
 
     def finish(self, actor, n, operation, result, *, hold=False):
+        need(self.serial_writer, "ISSUE_SINGLE_WRITER_REQUIRED")
         role = self.role(actor)
         before = role + "-running"
         after = "held" if hold else next(s for s in END[before] if s != "held")
-        _, _, receipts = self.target(n)
-        last_claim = next((r for r in reversed(receipts)
-                           if r.get("kind") == "transition" and r.get("from") == role + "-ready"
-                           and r.get("to") == before), None)
+        issue, _, records = self.target(n)
+        last_claim = next((r for r in reversed(records)
+                           if r.get("kind") == "claim"), None)
         need(last_claim and last_claim["result"] == {"actor": actor, "role": role},
              "ISSUE_RESULT_ROLE_OR_ACTOR")
         need(isinstance(result, dict), "ISSUE_RESULT")
-        return self.transition(n, before, after, operation,
-                               {"actor": actor, "role": role, "result": result})
+        expected = {"actor": actor, "role": role, "result": result}
+        current, _ = state(issue)
+        need(current == before or (current == after and any(
+            r.get("kind") == "work" and r.get("operation") == operation
+            and r.get("result") == expected for r in records)), "ISSUE_STAGE_CHANGED")
+        self.record(n, "work", operation, expected)
+        return self.set_stage(n, before, after)
 
-    def target(self, n):
+    def get_issue(self, n):
         n = str(n)
         need(n.isdecimal() and int(n) > 0, "ISSUE_NUMBER")
         issue = self.client.api("issues/" + n)
         need(str(issue["number"]) == n and "pull_request" not in issue, "ISSUE_NUMBER")
+        return issue
+
+    def target(self, n):
+        n = str(n)
+        issue = self.get_issue(n)
         notes = list(self.client.pages("issues/" + n + "/comments"))
-        # A human note can be created while reading. Never accept partial data.
-        match = self.client.api("issues/" + n)
-        need(issue == match and issue["comments"] == len(notes), "ISSUE_CHANGED")
-        receipts = []
+        records = []
         for note in notes:
             if note.get("user", {}).get("login") == self.owner and note["body"].startswith(MARK):
                 r = decode(note["body"])
                 need(r["issue"] == n, "ISSUE_RECEIPT_WRONG_TICKET")
-                receipts.append(r)
-        return issue, notes, receipts
+                records.append(r)
+        return issue, notes, records
 
-    def transition(self, n, before, after, operation, result):
-        """Single authorized caller. Append history before changing label.
+    def record(self, n, kind, operation, result):
+        """Append work history once for the same submission; no status fields."""
+        need(self.serial_writer, "ISSUE_SINGLE_WRITER_REQUIRED")
+        need(kind in ("claim", "work"), "ISSUE_RECORD_KIND")
+        need(isinstance(operation, str) and operation and isinstance(result, dict), "ISSUE_OPERATION")
+        n = str(n)
+        record = {"kind": kind, "issue": n, "operation": operation, "result": deepcopy(result)}
+        body = encode(record)
+        _, _, records = self.target(n)
+        hits = [r for r in records if r.get("operation") == operation]
+        if hits:
+            need(hits == [record], "ISSUE_OPERATION_CONFLICT")
+            return
+        ack = self.client.api("issues/" + n + "/comments", "POST", {"body": body})
+        need(ack.get("body") == body and ack.get("user", {}).get("login") == self.owner,
+             "ISSUE_COMMENT_UNCONFIRMED")
 
-        A repeated operation recovers an interrupted label update, not a
-        second write of the work result. Unknown errors stop the caller.
+    def set_stage(self, n, before, after):
+        """Change only the selected Issue's workflow label, not its history.
+
+        Read current state straight from GitHub, never reconstruct it from
+        comments, a ledger, or a previously stored local stage. Preserve
+        unrelated labels and the priority. The repeated same update is safe.
         """
         need(self.serial_writer, "ISSUE_SINGLE_WRITER_REQUIRED")
         need(after in TRANSITIONS.get(before, ()), "ISSUE_TRANSITION")
-        need(isinstance(operation, str) and operation and isinstance(result, dict), "ISSUE_OPERATION")
         n = str(n)
-        record = {"kind": "transition", "issue": n, "from": before, "to": after,
-                  "operation": operation, "result": deepcopy(result)}
-        body = encode(record)
-        issue, _, receipts = self.target(n)
+        issue = self.get_issue(n)
         current, _ = state(issue)
-        hits = [r for r in receipts if r.get("operation") == operation]
-        if hits:
-            need(hits == [record] and receipts[-1] == record, "ISSUE_OPERATION_CONFLICT")
-            if current == after:
-                return issue
-        else:
-            need(current == before, "ISSUE_STAGE_CHANGED")
-            # If an earlier transition comment was appended but not reflected,
-            # recover that exact operation before creating a new one.
-            last = next((r for r in reversed(receipts) if r["kind"] == "transition"), None)
-            need(last is None or last["to"] == current, "ISSUE_TRANSITION_RECOVERY_REQUIRED")
-            ack = self.client.api("issues/" + n + "/comments", "POST", {"body": body})
-            need(ack.get("body") == body and ack.get("user", {}).get("login") == self.owner,
-                 "ISSUE_COMMENT_UNCONFIRMED")
-        fresh, _, receipts = self.target(n)
-        need(state(fresh)[0] == before and receipts[-1] == record, "ISSUE_TRANSITION_RECOVERY_REQUIRED")
-        new_labels = [v for v in labels(fresh) if not v.startswith("workflow:")] + [stage_label(after)]
+        if current == after:
+            need(after != "completed" or issue["state"] == "closed", "ISSUE_LABEL_UPDATE_UNCONFIRMED")
+            return issue
+        need(current == before, "ISSUE_STAGE_CHANGED")
+        new_labels = [v for v in labels(issue) if not v.startswith("workflow:")] + [stage_label(after)]
         updated = self.client.api("issues/" + n, "PATCH", {"labels": new_labels} | ({"state": "closed"} if after == "completed" else {}))
         need(state(updated)[0] == after and set(labels(updated)) == set(new_labels)
              and (after != "completed" or updated["state"] == "closed"),
