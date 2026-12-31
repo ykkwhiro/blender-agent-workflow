@@ -71,21 +71,28 @@ def describe(q):
     return result
 
 
+def option_identity(option):
+    # Identity of the requested job, not a fingerprint of its current title,
+    # priority or any other Issue.
+    return tuple(option.get(k) for k in ("issue", "role", "task", "event"))
+
+
 class Selection:
-    """One requested ticket, bound to the original inputs and registered worker."""
+    """A request for exactly one ticket and registered worker."""
 
     def __init__(self, q, option, route):
-        from .api import data, sha
-        self.option = dict(option)
+        self.option = option_identity(option)
         self.route = dict(route)
-        self.inputs = sha(data(q.issues))
 
     def bind(self, q):
-        """Narrow a fresh scheduler snapshot. Never add work or grant a route."""
-        from .api import data, sha
-        if (self.route not in q.work_routes or self.route["mode"] != "native"
-                or self.option not in q.eligible or sha(data(q.issues)) != self.inputs):
+        """Use current eligibility, not equality with the old snapshot."""
+        from . import work_routes
+        if self.route not in q.work_routes or self.route["mode"] != "native":
+            return False
+        eligible = [o for o in q.eligible if option_identity(o) == self.option
+                    and work_routes.choose(q, o, only=self.route)]
+        if len(eligible) != 1:
             return False
         q.work_routes = [self.route]
-        q.eligible = [o for o in q.eligible if o == self.option]
+        q.eligible = eligible
         return True

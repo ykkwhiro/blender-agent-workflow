@@ -162,16 +162,18 @@ class TicketCycle(unittest.TestCase):
         self.assertEqual(self.port.dispatch_once.call_count, 1)
         self.assertEqual(self.cycle.host.session.actions, ["tick", "start", "tick"])
 
-    def test_ticket_edited_during_selection_gets_no_reservation(self):
+    def test_ticket_edit_during_selection_uses_current_contents(self):
         def edit_first(actor, refs):
             issue = self.store.state["issues"]["1"]
             issue["body"] = issue["body"].replace("Left edge", "Right edge")
             self.store.save()
             return "1"
         self.port.pick_ticket = edit_first
-        self.assertEqual(self.cycle.drain()["waiting"]["refill"], "ticket_changed")
-        self.assertFalse(self.cycle.host.session.actions)
-        self.port.dispatch_once.assert_not_called()
+        batch = self.cycle.drain()
+        self.assertEqual(len(batch["dispatch"]), 1)
+        self.port.dispatch_once.assert_called_once()
+        folder = self.port.dispatch_once.call_args.args[2]
+        self.assertIn("Right edge offset", (folder/"context.json").read_text())
 
     def test_declined_ticket_does_not_create_a_reservation(self):
         self.port.pick_ticket = Mock(return_value=None)
