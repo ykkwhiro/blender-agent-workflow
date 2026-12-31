@@ -108,18 +108,18 @@ class TestFilteredAssignment(unittest.TestCase):
               issue(7,stage="plan-ready",priority="high"),issue(8,stage="held",priority="high")]
         rows += [issue(n, priority="high")|{"state":"closed"} for n in range(100,100+archived)]
         f=Fake(rows)
-        a=IssueAuthority(f,"tester",serial_writer=True)
-        result=a.claim("research","worker-one","claim-one")
+        a=IssueAuthority(f,"tester",serial_writer=True, worker_roles={"worker-one":"research","worker-two":"research","planner":"plan"})
+        result=a.claim("worker-one","claim-one")
         self.assertEqual(result["issue"]["number"],15)
         self.assertEqual(state(f.rows["15"])[0],"research-running")
         self.assertTrue(all(e.startswith("issues?") or e.startswith("issues/15") for e,_ in f.calls))
         self.assertEqual(sum(e.startswith("issues?") for e,_ in f.calls),5)
-        self.assertIsNone(a.choose("plan"))
+        self.assertIsNone(a.choose("planner"))
         self.assertEqual(len(f.notes["15"]),1)
         self.assertEqual(len(f.notes["16"]),0)
         self.assertEqual(len(f.notes["7"]),0)
         a.transition(15,"research-running","plan-ready","done",{"text":"research"})
-        second=a.claim("research","worker-two","claim-two")
+        second=a.claim("worker-two","claim-two")
         self.assertEqual(second["issue"]["number"],16)
         return len(f.calls)
 
@@ -128,8 +128,46 @@ class TestFilteredAssignment(unittest.TestCase):
 
     def test_priority_medium_then_low_and_oldest(self):
         f=Fake([issue(1,priority="low"),issue(3,priority="medium"),issue(4,priority="medium")])
-        a=IssueAuthority(f,"tester",serial_writer=True)
-        self.assertEqual(a.choose("research")["number"],3)
+        a=IssueAuthority(f,"tester",serial_writer=True, worker_roles={"a":"research"})
+        self.assertEqual(a.choose("a")["number"],3)
         self.assertTrue(all(endpoint.startswith("issues?") for endpoint,_ in f.calls))
         f.rows["3"]["state"]=f.rows["4"]["state"]="closed"
-        self.assertEqual(a.choose("research")["number"],1)
+        self.assertEqual(a.choose("a")["number"],1)
+
+
+class TestExplicitWorkerRoles(unittest.TestCase):
+    def test_research_and_plan_are_separate_one_to_one_roles(self):
+        f=Fake([issue(1), issue(2,stage="held")])
+        workers={"A":"research","B":"plan","C":"edit","D":"review"}
+        a=IssueAuthority(f,"tester",serial_writer=True,worker_roles=workers)
+        with self.assertRaisesRegex(ValueError,"NOT_REGISTERED"):
+            a.claim("unknown","unknown")
+        self.assertIsNone(a.claim("B","no-plan-yet"))
+        packet=a.claim("A","study-claim")
+        self.assertEqual(packet["role"],"research")
+        self.assertNotIn("task",packet)
+        with self.assertRaisesRegex(ValueError,"ROLE_OR_ACTOR"):
+            a.finish("B",1,"wrong",{"text":"not permitted"})
+        a.finish("A",1,"study-result",{"findings":"文献調査原文"})
+        self.assertIsNone(a.claim("A","no-more-research"))
+        packet=a.claim("B","plan-claim")
+        self.assertEqual(packet["role"],"plan")
+        self.assertEqual(packet["issue"]["number"],1)
+        self.assertIn("文献調査原文",str(packet["comments"]))
+        a.finish("B",1,"plan-result",{"method":"方針原文"})
+        packet=a.claim("C","edit-claim")
+        self.assertEqual(packet["role"],"edit")
+        a.finish("C",1,"edit-result",{"candidate":"fixture"})
+        packet=a.claim("D","review-claim")
+        self.assertEqual(packet["role"],"review")
+        a.finish("D",1,"review-result",{"verdict":"pass"})
+        self.assertEqual(state(f.rows["1"])[0],"completed")
+        self.assertEqual(f.rows["1"]["state"],"closed")
+        self.assertTrue(all(e.startswith("issues?") or e.startswith("issues/1") for e,_ in f.calls))
+        self.assertEqual(f.rows["2"]["comments"],0)
+        self.assertEqual([decode(n["body"])["result"]["role"] for n in f.notes["1"]],
+                         ["research","research","plan","plan","edit","edit","review","review"])
+
+    def test_worker_role_cannot_be_ambiguous(self):
+        with self.assertRaisesRegex(ValueError,"ROLE_CONFIG"):
+            IssueAuthority(Fake([]),"tester",worker_roles={"A":["research","plan"]})

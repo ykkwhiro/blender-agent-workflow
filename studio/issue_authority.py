@@ -14,7 +14,8 @@ STAGES = ("research-ready", "research-running", "plan-ready", "plan-running",
           "edit-ready", "edit-running", "review-ready", "review-running",
           "held", "deferred", "completed", "duplicate")
 PRIORITIES = ("high", "medium", "low")
-START = {r + "-ready": r + "-running" for r in ("research", "plan", "edit", "review")}
+ROLES = ("research", "plan", "edit", "review")
+START = {r + "-ready": r + "-running" for r in ROLES}
 END = {r + "-running": {s, "held"} for r, s in
        (("research", "plan-ready"), ("plan", "edit-ready"),
         ("edit", "review-ready"), ("review", "completed"))}
@@ -131,8 +132,17 @@ class IssueAuthority:
     including transition receipts. No global job ledger is written. Serial
     writer scope must be enforced by the caller/host, not by GitHub.
     """
-    def __init__(self, client, owner, *, serial_writer=False):
+    def __init__(self, client, owner, *, serial_writer=False, worker_roles=None):
         self.client, self.owner, self.serial_writer = client, owner, serial_writer
+        # Project configuration, not ticket state or another job ledger.
+        config = {} if worker_roles is None else worker_roles
+        need(isinstance(config, dict) and all(isinstance(a, str) and a and r in ROLES
+                    for a, r in config.items()), "ISSUE_WORKER_ROLE_CONFIG")
+        self.worker_roles = dict(config)
+
+    def role(self, actor):
+        need(isinstance(actor, str) and actor in self.worker_roles, "ISSUE_WORKER_NOT_REGISTERED")
+        return self.worker_roles[actor]
 
     def first(self, stage, priority=None):
         wanted = [stage_label(stage)] + ([priority_label(priority)] if priority else [])
@@ -151,8 +161,8 @@ class IssueAuthority:
                 return i
             page += 1
 
-    def choose(self, role):
-        need(role + "-ready" in START, "ISSUE_ROLE")
+    def choose(self, actor):
+        role = self.role(actor)
         # One active ticket across roles; filtered existence checks, no history read.
         for active in START.values():
             if self.first(active):
@@ -163,17 +173,32 @@ class IssueAuthority:
                 return candidate
         return None
 
-    def claim(self, role, actor, operation):
-        need(self.serial_writer and isinstance(actor, str) and actor, "ISSUE_SINGLE_WRITER_REQUIRED")
-        candidate = self.choose(role)
+    def claim(self, actor, operation):
+        need(self.serial_writer, "ISSUE_SINGLE_WRITER_REQUIRED")
+        role = self.role(actor)
+        candidate = self.choose(actor)
         if candidate is None:
             return None
         n = str(candidate["number"])
         before = role + "-ready"
-        self.transition(n, before, START[before], operation, {"actor": actor})
+        self.transition(n, before, START[before], operation, {"actor": actor, "role": role})
         issue, notes, _ = self.target(n)
         # Only this Issue reaches the worker, never the filtered candidate list.
-        return {"issue": issue, "comments": notes}
+        return {"role": role, "issue": issue, "comments": notes}
+
+    def finish(self, actor, n, operation, result, *, hold=False):
+        role = self.role(actor)
+        before = role + "-running"
+        after = "held" if hold else next(s for s in END[before] if s != "held")
+        _, _, receipts = self.target(n)
+        last_claim = next((r for r in reversed(receipts)
+                           if r.get("kind") == "transition" and r.get("from") == role + "-ready"
+                           and r.get("to") == before), None)
+        need(last_claim and last_claim["result"] == {"actor": actor, "role": role},
+             "ISSUE_RESULT_ROLE_OR_ACTOR")
+        need(isinstance(result, dict), "ISSUE_RESULT")
+        return self.transition(n, before, after, operation,
+                               {"actor": actor, "role": role, "result": result})
 
     def target(self, n):
         n = str(n)
