@@ -10,7 +10,7 @@ import sys
 import tempfile
 from datetime import datetime, UTC
 from .api import data, sha, unique, need
-from .monitor import assess, Snapshot, parse_time, safe_time, fmt, seconds
+from .monitor import assess, Snapshot, parse_time, safe_time, fmt, seconds, RETIRED_LAUNCH_ALERTS
 from .dispatch import Queue
 from .project import load
 from .human_signal_adapter import private_dir, safe_regular, read_private, read_envelope
@@ -28,9 +28,8 @@ CRITICAL = {
     "DUPLICATE_RUNNING_ACTOR",
 }
 STALL = {
-    "ELIGIBLE_NOT_DISPATCHED", "ASSIGNMENT_NOT_STARTED",
     "QUALITY_CAPTURE_LONG", "RUNNING_INSTANCE_MISSING",
-    "TERMINAL_CALLBACK_MISSING", "INSTANCE_START_STALLED",
+    "TERMINAL_CALLBACK_MISSING",
     "ACTOR_HEARTBEAT_STALE", "PENDING_RECEIPT", "ISSUE_CREATION_PENDING",
     "REVIEW_WAIT_LONG", "SNAPSHOT_INVALID", "RECEIPT_INCONSISTENT",
     "CONFIG_MISMATCH", "ACTUAL_INSTANCE_UNKNOWN",
@@ -347,6 +346,9 @@ def evaluate(project,payload,previous=None,*,now=None,trusted_signals=None,local
 
     for k,r in incidents.items():
         if k in desired:continue
+        if r["item"]["code"] in RETIRED_LAUNCH_ALERTS:
+            r.update(status="retired", verified=False, pending=None, eligible=False)
+            continue
         domain=r["item"]["domain"]
         r["pending"]=None
         # A missing observation or a planned pause is not recovery, even
