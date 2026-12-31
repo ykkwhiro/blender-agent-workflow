@@ -6,6 +6,7 @@ transition is reconciled before the next dispatch. This adapter is not yet
 wired into the production Blender runner.
 """
 from copy import deepcopy
+from urllib.parse import urlencode
 from .api import data, need, sha
 from . import ledger
 
@@ -132,6 +133,47 @@ class IssueAuthority:
     """
     def __init__(self, client, owner, *, serial_writer=False):
         self.client, self.owner, self.serial_writer = client, owner, serial_writer
+
+    def first(self, stage, priority=None):
+        wanted = [stage_label(stage)] + ([priority_label(priority)] if priority else [])
+        params = {"state": "open", "labels": ",".join(wanted), "sort": "created",
+                  "direction": "asc", "per_page": 1}
+        page = 1
+        while True:
+            rows = self.client.api("issues?" + urlencode(params | {"page": page}))
+            need(type(rows) is list and len(rows) <= 1, "ISSUE_PAGE")
+            if not rows:
+                return None
+            i = rows[0]
+            if "pull_request" not in i:
+                s, p = state(i)
+                need(s == stage and (priority is None or priority == p), "ISSUE_FILTER_MISMATCH")
+                return i
+            page += 1
+
+    def choose(self, role):
+        need(role + "-ready" in START, "ISSUE_ROLE")
+        # One active ticket across roles; filtered existence checks, no history read.
+        for active in START.values():
+            if self.first(active):
+                return None
+        for priority in PRIORITIES:
+            candidate = self.first(role + "-ready", priority)
+            if candidate:
+                return candidate
+        return None
+
+    def claim(self, role, actor, operation):
+        need(self.serial_writer and isinstance(actor, str) and actor, "ISSUE_SINGLE_WRITER_REQUIRED")
+        candidate = self.choose(role)
+        if candidate is None:
+            return None
+        n = str(candidate["number"])
+        before = role + "-ready"
+        self.transition(n, before, START[before], operation, {"actor": actor})
+        issue, notes, _ = self.target(n)
+        # Only this Issue reaches the worker, never the filtered candidate list.
+        return {"issue": issue, "comments": notes}
 
     def target(self, n):
         n = str(n)

@@ -22,6 +22,16 @@ class Fake:
 
     def api(self, endpoint, method="GET", payload=None):
         self.calls.append((endpoint,method))
+        if endpoint.startswith("issues?"):
+            q=parse_qs(urlsplit(endpoint).query)
+            assert q["state"]==["open"] and q["per_page"]==["1"]
+            assert q["sort"]==["created"] and q["direction"]==["asc"]
+            wanted=set(q["labels"][0].split(","))
+            result=[v for v in self.rows.values() if v["state"]=="open"
+                    and wanted <= {x["name"] for x in v["labels"]}]
+            result.sort(key=lambda i:i["number"])
+            page=int(q["page"][0])-1
+            return deepcopy(result[page:page+1])
         n=endpoint.split("/")[1]
         if endpoint.endswith("/comments") and method=="POST":
             note={"id":len(self.notes[n])+1, "user":{"login":"tester"}, "body":payload["body"]}
@@ -90,3 +100,36 @@ class TestIssueAuthority(unittest.TestCase):
         a.transition(1,"research-ready","research-running","claim",{"actor":"a"})
         self.assertEqual(f.notes["1"][0]["body"],"普通のコメント")
         self.assertEqual(state(f.rows["1"])[0],"research-running")
+
+
+class TestFilteredAssignment(unittest.TestCase):
+    def check(self, archived):
+        rows=[issue(9,priority="low"),issue(15,priority="high"),issue(16,priority="high"),
+              issue(7,stage="plan-ready",priority="high"),issue(8,stage="held",priority="high")]
+        rows += [issue(n, priority="high")|{"state":"closed"} for n in range(100,100+archived)]
+        f=Fake(rows)
+        a=IssueAuthority(f,"tester",serial_writer=True)
+        result=a.claim("research","worker-one","claim-one")
+        self.assertEqual(result["issue"]["number"],15)
+        self.assertEqual(state(f.rows["15"])[0],"research-running")
+        self.assertTrue(all(e.startswith("issues?") or e.startswith("issues/15") for e,_ in f.calls))
+        self.assertEqual(sum(e.startswith("issues?") for e,_ in f.calls),5)
+        self.assertIsNone(a.choose("plan"))
+        self.assertEqual(len(f.notes["15"]),1)
+        self.assertEqual(len(f.notes["16"]),0)
+        self.assertEqual(len(f.notes["7"]),0)
+        a.transition(15,"research-running","plan-ready","done",{"text":"research"})
+        second=a.claim("research","worker-two","claim-two")
+        self.assertEqual(second["issue"]["number"],16)
+        return len(f.calls)
+
+    def test_no_all_ticket_or_comment_listing_with_500_completed_tickets(self):
+        self.assertEqual(self.check(0),self.check(500))
+
+    def test_priority_medium_then_low_and_oldest(self):
+        f=Fake([issue(1,priority="low"),issue(3,priority="medium"),issue(4,priority="medium")])
+        a=IssueAuthority(f,"tester",serial_writer=True)
+        self.assertEqual(a.choose("research")["number"],3)
+        self.assertTrue(all(endpoint.startswith("issues?") for endpoint,_ in f.calls))
+        f.rows["3"]["state"]=f.rows["4"]["state"]="closed"
+        self.assertEqual(a.choose("research")["number"],1)

@@ -9,3 +9,7 @@
 - No production migration or label creation has been performed. Existing dispatch, model promotion, worker launch and review controls have not been switched to this experimental adapter. Do not run this new adapter and old dispatcher as writers at the same time. Independent review, full task lifecycle integration, and a private dry run are prerequisites to rollout.
 
 Run the isolated storage and migration fixtures with `PYTHONPATH=tests:. python3 -B -m unittest issue_authority_test -q`.
+
+## Filtered assignment branch
+
+The sole purpose of this child branch is to stop normal full-ticket fetching. Query open Issues for active labels only to ensure a serial worker is free. Then query the requested ready label plus high, medium, low priority, stopping at the first match. Each request asks for one Issue, oldest first. No repository-wide Issue or comment list, no closed tickets, and no unrelated Issue comments. The worker receives only its selected Issue. The offline fixture compares 0 and 500 closed Issues and verifies identical request count. Production runner integration remains pending.
