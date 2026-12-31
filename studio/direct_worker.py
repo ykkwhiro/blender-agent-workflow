@@ -233,9 +233,7 @@ def prepare(q,r,a,x):
             need(set(requested)<=supported,"PLANNING_OPERATION_NOT_SUPPORTED_IN_SCOPE")
             draft["scope"]=scope
         draft["resources"]=q.row_recorded(draft)
-        if q.conflict(q.row_locks(draft),ignore=r["issue"]):
-            r.update(draft,reason="Reservation conflict; ready for safe reassignment after conflicting edit releases.")
-            return q.end(r,"ready","planning_wait")
+        need(set(q.active_rows)=={r["job"]},"SERIAL_BUSY")
         grant=secrets.token_hex(16)
     else:
         need(requested==["whole_blend"] and "vertex_request" not in x,"PLANNING_OPERATION_NOT_SUPPORTED_IN_SCOPE")
