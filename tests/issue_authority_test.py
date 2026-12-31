@@ -1,13 +1,9 @@
 from copy import deepcopy
-from types import SimpleNamespace
 from urllib.parse import urlsplit, parse_qs
 import unittest
-from studio.api import sha
-from studio.issue_store import encode as legacy_encode
-from studio.ledger import split
-from studio.issue_authority import IssueAuthority, migration_plan, state, decode, encode
-
-P = SimpleNamespace(identity="fixture", owner="tester", record_marker="<!-- old -->", record_label="Test")
+import subprocess
+import sys
+from studio.issue_authority import IssueAuthority, state, decode, encode
 
 def issue(n, stage="research-ready", priority="medium", title="issue"):
     return {"number":int(n), "title":title, "body":"問題の本文", "state":"open", "comments":0,
@@ -51,26 +47,34 @@ class Fake:
         return deepcopy(self.notes[endpoint.split("/")[1]])
 
 class TestIssueAuthority(unittest.TestCase):
-    def test_migration_keeps_history_and_project_minimal(self):
-        a={"issue":"1","seq":1,"event":"finish","state":"discovered","priority":1,
-           "role":"research","reason":"原文をそのまま","study":{"findings":"研究結果"}}
-        b=a|{"seq":2,"state":"ready","event":"finish","plan":{"method":"元の計画"}}
-        h1=sha(legacy_encode(a,P).encode());h2=sha(legacy_encode(b,P).encode())
-        board={"version":4,"project":"fixture","basis":{"commit":"old"},
-               "active":{},"pending":None,"seq":2,"heads":{"1":h2},
-               "ledger":{"events":{h2:split(b),h1:split(a)}},
-               "research_sources_v1":{"1":[{"text":"資料原文"}]}}
-        rows={"1":issue(1), "2":issue(2)}
-        out=migration_plan(P,board,rows,deferred={"2"})
-        self.assertEqual(out["project_current"],{"project":"fixture","basis":{"commit":"old"}})
-        history=[decode(x) for x in out["issues"]["1"]["comments_to_append"]]
-        self.assertEqual([r["event"] for r in history[:2]],[split(a),split(b)])
-        self.assertEqual(history[2]["value"],[{"text":"資料原文"}])
-        self.assertIn("workflow:edit-ready",out["issues"]["1"]["labels"])
-        self.assertIn("priority:high",out["issues"]["1"]["labels"])
-        self.assertIn("workflow:deferred",out["issues"]["2"]["labels"])
-        with self.assertRaisesRegex(ValueError,"DRAIN"):
-            migration_plan(P,board|{"active":{"job":"1"}},rows)
+    def test_fresh_runtime_does_not_import_or_read_legacy_history(self):
+        # Fresh interpreter: forbid the old runner, ledger, history cache and
+        # migration itself. No double-store or old history is available.
+        script = """
+import sys
+import importlib.abc
+class NoLegacy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in {'studio.ledger','studio.issue_store','studio.durable',
+                        'studio.history_cache','studio.dispatch','studio.producer_session',
+                        'studio.issue_migration'}:
+            raise AssertionError('Unexpected legacy import: ' + fullname)
+sys.meta_path.insert(0, NoLegacy())
+from issue_authority_test import Fake, issue
+from studio.issue_authority import IssueAuthority, state
+f=Fake([issue(1), issue(2,stage='held')] +
+       [issue(i)|{'state':'closed'} for i in range(100,600)])
+roles={'a':'research','b':'plan','c':'edit','d':'review'}
+for actor in roles:
+    a=IssueAuthority(f,'tester',serial_writer=True,worker_roles=roles)
+    assert a.claim(actor,'claim-'+actor)['issue']['number']==1
+    a.finish(actor,1,'result-'+actor,{'text':'fixture'})
+assert state(f.rows['1'])[0]=='completed'
+assert all(endpoint.startswith('issues?') or endpoint.startswith('issues/1')
+           for endpoint,_ in f.calls)
+assert not f.notes['2']
+"""
+        subprocess.run([sys.executable, "-B", "-c", script], check=True)
 
     def test_label_only_update_has_no_history_reads_or_writes(self):
         f=Fake([issue(1),issue(2)])

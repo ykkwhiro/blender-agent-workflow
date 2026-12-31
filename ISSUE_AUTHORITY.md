@@ -21,3 +21,19 @@ The project config maps each registered worker to exactly one role, e.g. `{"A":"
 ## Label-only stage branch
 
 Standalone stage changes use `set_stage`: one Issue GET and one PATCH (or just GET when already at the requested state). No stage values are persisted by the runner, no from/to status in new work comments, and no comment chronology determines eligibility. Historical migration records remain intact. The tests deliberately change a stage label despite an old conflicting history record, and restart the adapter after a work-result label-write failure. This is a candidate for the new Issue-only route, not yet the existing production entry point or real model approval.
+
+## No routine full-history verification
+
+The normal Issue adapter has no import of the legacy ledger, history cache,
+producer session, or migration module. Explicit migration preparation lives
+in `studio.issue_migration` and preserves old ticket records verbatim. Do not
+invoke it from routine assignment, status updates or completion. If an
+anomaly needs investigation, inspect the affected Issue and relevant old
+records manually, not as a new automated or LLM intermediary.
+
+Run the normal and explicit migration tests separately:
+`PYTHONPATH=tests:. python3 -B -m unittest issue_authority_test issue_migration_test -q`.
+The fresh-process normal-cycle fixture forbids imports of legacy history
+modules and processes only its selected ticket among 500 closed tickets.
+The existing legacy production entry point has not yet been replaced;
+this test is of the Issue-only adapter, not live Work dispatch.
