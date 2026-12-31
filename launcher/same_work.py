@@ -13,7 +13,6 @@ import sys
 from launcher.event_host import EventHost
 from launcher.ticket_context import result
 from launcher.ticket_queue import pull_next
-from launcher.ticket_worker import TicketWorker
 from studio import completion, hold_retry, tickets, work_routes
 from studio.api import data, digest, need, sha, unique
 from studio.producer_session import ProducerSession
@@ -42,7 +41,7 @@ def run(host, actor, stage, workspace, reserve, exchange):
         # Never claim a model-bound retry, even if another worker could take it.
         q.eligible = [o for o in q.eligible if tickets.stage(o) == stage and
                       not hold_retry.bound(q.rows.get(o["issue"], {}),next_role=o["role"])]
-        step = pull_next(host, q, tip, [role], {}, worker_factory=TicketWorker,
+        step = pull_next(host, q, tip, [role], {},
                          stages={actor: [stage]})
         if not step or not step.get("assigned_job") or step.get("reconcile"):
             return dict(status="idle" if not step else step.get("reason","reconcile"), completed=count)

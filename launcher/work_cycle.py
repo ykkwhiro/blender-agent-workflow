@@ -11,7 +11,6 @@ from pathlib import Path
 from launcher import cold_handoff
 from launcher.event_host import EventHost
 from launcher.work_runtime import WorkRuntime
-from launcher.ticket_worker import TicketWorker
 from launcher.ticket_queue import pull_next, accepts
 from studio import completion, hold_retry, human_notify, monitor, operations, quality_report, work_routes
 from studio.api import data, need, sha
@@ -21,12 +20,11 @@ from studio.project import load
 
 class WorkCycle:
     def __init__(self, config=None, journal=None, port=None, *, host=None, runtime=None,
-                 worker_factory=TicketWorker, queue_pull=pull_next):
+                 queue_pull=pull_next):
         self.port = port
         self.waiting = {}
         self.host = self._connect(config, journal, port) if host is None else host
         self.runtime = WorkRuntime(self.host, port, self.waiting) if runtime is None else runtime
-        self.worker_factory = worker_factory
         self.queue_pull = queue_pull
 
     @staticmethod
@@ -289,9 +287,8 @@ class WorkCycle:
             if claims >= h.dispatch["max_steps"]:
                 self.waiting["refill"] = "batch_limit"
                 break
-            step = self.queue_pull(h, q, tip, roles, self.waiting, worker_factory=self.worker_factory,
-                             stages=getattr(self.port, "ticket_stages", None),
-                             pick=getattr(self.port, "pick_ticket", None))
+            step = self.queue_pull(h, q, tip, roles, self.waiting,
+                                   stages=getattr(self.port, "ticket_stages", None))
             if step:
                 if step.get("reconcile"):
                     return step | dict(dispatch=sent)

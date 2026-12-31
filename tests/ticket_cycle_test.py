@@ -163,22 +163,22 @@ class TicketCycle(unittest.TestCase):
         self.assertEqual(self.cycle.host.session.actions, ["tick", "start", "tick"])
 
     def test_ticket_edited_during_selection_gets_no_reservation(self):
-        def edit_first(actor, refs):
+        host = self.cycle.host
+        original = host.refill_once
+        def edit_first(*args, **kwargs):
             issue = self.store.state["issues"]["1"]
             issue["body"] = issue["body"].replace("Left edge", "Right edge")
             self.store.save()
-            return "1"
-        self.port.pick_ticket = edit_first
-        self.assertEqual(self.cycle.drain()["waiting"]["refill"], "ticket_changed")
-        self.assertFalse(self.cycle.host.session.actions)
+            return original(*args, **kwargs)
+        with patch.object(host, "refill_once", side_effect=edit_first):
+            self.assertEqual(self.cycle.drain()["waiting"]["refill"], "ticket_changed")
+        self.assertFalse(host.session.actions)
         self.port.dispatch_once.assert_not_called()
 
-    def test_declined_ticket_does_not_create_a_reservation(self):
-        self.port.pick_ticket = Mock(return_value=None)
-        batch = self.cycle.drain()
-        self.port.pick_ticket.assert_called_once_with("a", (dict(issue="1", stage="research"),))
-        self.assertEqual(batch["waiting"], {"a": "worker_declined"})
-        self.assertFalse(self.cycle.host.session.actions)
+    def test_queue_is_not_exposed_to_worker_choice(self):
+        self.port.pick_ticket = Mock(side_effect=AssertionError("queue disclosed"))
+        self.drain("a", "research")
+        self.port.pick_ticket.assert_not_called()
 
     def test_plan_scope_checked_at_admission_and_staging(self):
         self.finish(*self.drain("a", "research"), verdict="studied")

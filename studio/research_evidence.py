@@ -218,8 +218,18 @@ def describe(q, row, out):
                     "references in the text. Include the subject and required sources. Classify every "
                     "presented ID exactly once. Confirm all registered files by digest. Recheck the prior "
                     "plan if supplied. If anything is unknown, hold. Never copy a prior declaration.")
+    if row.get("ticket_study"):
+        # The stored proof still pins the explicitly linked inputs on the host.
+        # A role must not be asked to claim it read other ticket records.
+        contract.update(ticket_only=True, required=[row["issue"]], presented=[],
+                        available_issues=[row["issue"]],
+                        instructions="Read only the assigned ticket and its staged materials. "
+                        "Declare only this issue in consulted_issues; cited_issues may contain "
+                        "only this issue, and title_only_issues must be empty. "
+                        "Verify all supplied artifacts and any prior plan by digest. "
+                        "If inputs are insufficient, hold.")
     out.update(research_contract=contract,
-               compare_issues={k:q.info[k]["title"] for k in c["presented"] if k in q.info and k not in q.outbox_hidden},
+               compare_issues={k:q.info[k]["title"] for k in contract["presented"] if k in q.info and k not in q.outbox_hidden},
                prior_plan=row.get("prior_plan"), prior_basis=row.get("prior_basis"))
     if row.get("ticket_study"):
         out["finish_fields"].remove("comparison")
@@ -231,7 +241,7 @@ def describe(q, row, out):
     # Share the underlying role fields and per-title one-of checks with legacy
     # templates. There is no legacy no-declaration option for new assignments.
     template = research_finish.template(out, dict(contract, dependencies=contract["available_issues"],
-                                                 materials={"required": c["required"]}))
+                                                 materials={"required": contract["required"]}))
     schema = out["finish_schema"] = template["finish_schema"]
     fields = schema["properties"]
     declaration = fields[FIELD] = fields.pop(research_finish.FIELD)
@@ -285,13 +295,19 @@ def prepare(q, row, x):
     used = ids(a["consulted_issues"])
     titles = ids(a["title_only_issues"])
     shown = set(c["presented"])
-    need(set(c["required"]) <= used <= c["catalog"].keys() and ids(a["cited_issues"]) <= used
-         and titles == shown - used, "RESEARCH_DECLARATION_INCOMPLETE")
+    if row.get("ticket_study"):
+        need(used == {row["issue"]} and ids(a["cited_issues"]) <= used and not titles,
+             "RESEARCH_DECLARATION_INCOMPLETE")
+    else:
+        need(set(c["required"]) <= used <= c["catalog"].keys() and ids(a["cited_issues"]) <= used
+             and titles == shown - used, "RESEARCH_DECLARATION_INCOMPLETE")
     try:
         result = proof(q, row["issue"], used, c["presented"])
     except ValueError:
         return None
     selected = result["ids"]
+    if row.get("ticket_study") and selected != c["required"]:
+        return None
     if result["display"] != c["display"] or not set(selected) <= c["catalog"].keys():
         return None
     if result["hash"] != sha(data({k:c["catalog"][k] for k in selected})):

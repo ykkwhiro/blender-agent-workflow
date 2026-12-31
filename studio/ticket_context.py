@@ -97,6 +97,15 @@ def context(job, brief=None):
         if contract and (not bound or bound.get("proof_sha256")!=contract.get("sha256")
                          or set(bound.get("subjects",{}))!=set(contract.get("required",[]))):
             missing.append("required_sources")
+        if isinstance(bound,dict) and bound.get("ticket_only") is True:
+            subject = bound.get("subjects",{})
+            if set(subject)!={job["issue"]} or set(subject[job["issue"]])!={"source","materials"}:
+                missing.append("assigned_ticket_only")
+            if contract and (contract.get("ticket_only") is not True
+                             or contract.get("required")!=[job["issue"]]
+                             or contract.get("presented")!=[] or contract.get("available_issues")!=[job["issue"]]
+                             or job.get("compare_issues",{})):
+                missing.append("assigned_ticket_only")
     if contract and "materials" not in missing:
         needed = {a["sha256"] for a in contract["assets"]}
         if not needed <= {r["sha256"] for r in refs}:
@@ -144,9 +153,11 @@ def context(job, brief=None):
             packet["sources"] = bound["subjects"]
             packet["proof_sha256"] = bound["proof_sha256"]
     if contract:
-        # Only declared links and the frozen shortlist. No catalog, full issue or thread.
+        # Native ticket roles receive only their own subject; legacy roles keep their contract. No catalog, full issue or thread.
         packet["research"] = {k:contract[k] for k in
                               ("sha256","required","presented","prior_plan_sha256","instructions")}
+        if contract.get("ticket_only") is True:
+            packet["research"]["ticket_only"] = True
         packet["research"]["asset_sha256"] = [a["sha256"] for a in contract["assets"]]
         packet["research"]["titles"] = {k:job["compare_issues"][k] for k in contract["presented"]}
         if contract.get("prior_plan_sha256"):

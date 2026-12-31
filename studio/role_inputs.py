@@ -74,6 +74,9 @@ def requirements(q, row):
         need(n in selected and selected==proof["ids"]
              and sha(data({k:hashes[k] for k in selected}))==proof["hash"], "PLAN_CHANGED")
     need(len(selected)<=65, "MATERIAL_SCOPE")
+    # A ticket-driven role gets only its own subject. The producer still
+    # verifies declared dependency receipts and resolves their registered artifacts.
+    ticket_only = row.get("ticket_study") is True
     subjects = {}
     files = {}
     for k in selected:
@@ -84,6 +87,8 @@ def requirements(q, row):
             need(key not in files or files[key]==asset, "AMBIGUOUS_MATERIAL_ID")
             files[key] = asset
             names.append(key)
+        if ticket_only:
+            continue
         subjects[k] = dict(source=d["source"], materials=names)
         if k!=n:
             subjects[k].update(title=d["title"],problem=d["problem"],reference=d["reference"],
@@ -93,6 +98,9 @@ def requirements(q, row):
         need(assignment==proof["assets"], "STUDY_CHANGED")
     elif any("ticket" in q.info[k] for k in selected):
         need(proof.get("files_sha256")==sha(data(assignment)), "MATERIAL_CHANGED")
+    if ticket_only:
+        subjects = {n: dict(source=q.info[n]["source"], materials=sorted(files))}
+        result["ticket_only"] = True
     result.update(proof_sha256=sha(data(proof)), subjects=subjects,
                   files=files)
     need(len(data(result))<=65536, "MATERIAL_SCOPE")

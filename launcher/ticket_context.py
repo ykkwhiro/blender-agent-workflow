@@ -38,6 +38,11 @@ def result(start, packet, answer):
                  "ROLE_RESULT_FIELDS")
         if "research" in ctx and answer["verdict"]==approved:
             declaration = answer.get("research_evidence",{})
+            if ctx["research"].get("ticket_only") is True and declaration.get("complete") is True:
+                need(declaration.get("consulted_issues")==[job["issue"]]
+                     and declaration.get("title_only_issues")==[]
+                     and declaration.get("cited_issues") in ([],[job["issue"]]),
+                     "ASSIGNED_TICKET_ONLY")
             if declaration.get("complete") is True:
                 # Fill only mechanical pins. The researcher still declares actual use.
                 bindings = {k:ctx["research"][k] for k in

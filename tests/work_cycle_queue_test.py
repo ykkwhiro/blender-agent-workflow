@@ -184,12 +184,10 @@ class WorkQueue(unittest.TestCase):
     def test_only_selected_worker_and_ticket_can_start(self):
         self.port.ticket_stages = {"r1": ["plan"], "r2": ["research"]}
         q, _ = self.host.snapshot()
-        selected = q.eligible[1]["issue"]
-        self.port.pick_ticket = Mock(return_value=selected)
+        selected = q.eligible[0]["issue"]
+        self.port.pick_ticket = Mock(side_effect=AssertionError("queue disclosed"))
         self.once()
-        actor, refs = self.port.pick_ticket.call_args.args
-        self.assertEqual(actor, "r2")
-        self.assertTrue(all(set(r) == {"issue", "stage"} and r["stage"] == "research" for r in refs))
+        self.port.pick_ticket.assert_not_called()
         job, = self.host.snapshot()[0].active_rows.values()
         self.assertEqual((job["issue"], job["thread"]), (selected, "r2"))
 
@@ -202,12 +200,11 @@ class WorkQueue(unittest.TestCase):
         self.host._clear()
         self.assertEqual(list(self.host.snapshot()[0].active_rows), [winner])
 
-    def test_decline_timeout_or_bad_choice_never_falls_back(self):
+    def test_program_does_not_call_legacy_picker(self):
         self.port.ticket_stages = {"r1": ["research"]}
-        self.port.pick_ticket = Mock(side_effect=[TimeoutError, "not-listed", None])
-        for _ in range(3):
-            self.assertFalse(self.once()["dispatch"])
-        self.assertFalse(self.session.actions)
+        self.port.pick_ticket = Mock(side_effect=AssertionError("queue disclosed"))
+        self.assertTrue(self.once()["dispatch"])
+        self.port.pick_ticket.assert_not_called()
 
     def test_stage_change_and_missing_context_prevent_start(self):
         self.port.open_fresh_context = None

@@ -98,3 +98,21 @@ confirming its complete actual consulted Issue set. An old adapter or one
 unable to establish that set keeps strict full comparison. This
 feature does not increase configured worker/research caps; it prevents one
 specific cause of avoidable research restart while independent screens run.
+
+## Ticket-driven workers (research_intake_v1)
+
+The producer keeps the existing evidence graph, digests and declared input
+closure as host-only validation data. A ticket-driven worker receives one
+subject: its assigned ticket, the current model, and registered, explicitly
+linked artifacts staged for that ticket. It receives no other ticket's title,
+problem, reference text, comments or comparison list. A worker's declaration
+is about its own ticket: consulted_issues contains only its subject,
+cited_issues is a subset of that subject, and title_only_issues is empty.
+The producer separately checks the actual dependency and artifact proof; it
+never manufactures a worker declaration of having read other tickets.
+
+Existing ledger receipts and files are preserved. Drain old running assignments
+under their original contract before switching the code: the new result
+contract intentionally no longer accepts a ticket-driven worker's declarations
+about other tickets. An explicitly linked artifact can accompany the current
+ticket without sending its original ticket text.
