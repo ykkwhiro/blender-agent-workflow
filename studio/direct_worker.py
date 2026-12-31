@@ -130,7 +130,9 @@ def dependencies_current(q, r):
 
 
 def ready_valid(q,r):
-    return r.get("planning_basis")==r.get("basis")==q.basis and start_valid(q,r)
+    # The saved planning basis is provenance. In serial execution the edit
+    # binds to the current model on claim; only actual input changes matter.
+    return start_valid(q,r)
 
 
 def validate_footprint(q,r):

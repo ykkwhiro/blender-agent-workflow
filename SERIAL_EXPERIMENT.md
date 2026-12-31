@@ -28,3 +28,17 @@ acceptance tests.
 ```sh
 PYTHONPATH=tests:. python3 -B -m unittest serial_experiment_test ticket_pipeline_test ticket_scope_test five_worker_cycle_test
 ```
+
+## Ready tickets after a model update
+
+The current model version is not a reason to demote a prepared ticket. The
+ordinary worker claim and explicit ready selection keep the plan and bind
+the editing job to the latest model. A direct plan's original basis remains
+history, not a requirement that the entire model is unchanged. Existing checks
+of the actual ticket inputs and active edit/candidate integrity are retained.
+For a vertex-index-specific plan, a different version alone is allowed when
+the existing actual geometry fingerprint is unchanged; changed geometry still
+fails the existing footprint check, not an automatic return to research.
+The offline serial fixture simulates a previously approved model pointer
+change between planning and claim; it does not simulate a passed Blender
+candidate or replace real independent review.

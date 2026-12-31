@@ -265,14 +265,13 @@ class Queue:
             # tested operation-type/scope contract for component editing.
             if project.component and state=="ready" and not r.get("requested_types"):
                 state="discovered"
-            if state in ("ready", "review_wait") and r.get("basis") != self.basis:
-                if state == "ready":
-                    state = "discovered"
-                elif not project.component or project.whole(r.get("scope")):
-                    reason = "review_base_mismatch"
-            # A conflict-waited direct plan is already prepared. Reuse it
-            # unchanged if the exact basis and linked dependencies still agree;
-            # unrelated Issue transitions do not force repeated screening/planning.
+            # A pending plan is not an edit on the old model. Serial workers
+            # receive the current model at claim; a revision alone is not a
+            # reason to return a ready ticket to research. Keep the distinct
+            # base check on an already produced whole-model candidate.
+            if (state == "review_wait" and r.get("basis") != self.basis
+                    and (not project.component or project.whole(r.get("scope")))):
+                reason = "review_base_mismatch"
             if not reason and state=="ready" and r.get("planning_basis") and not direct_worker.ready_valid(self,r):
                 state="screened" if direct_worker.canonical_valid(self,r) else "discovered"
             if not reason and state=="ready" and not plan_inputs.current(self,r):
@@ -767,8 +766,8 @@ class Queue:
              and head == self.board["heads"].get(n), "STALE_SELECTION_HEAD")
         reason = text(x["reason"])
         row = self.rows[n]
-        need(row["state"] == "ready" and not row.get("quality_pending")
-             and row.get("basis") == self.basis, "NOT_READY_WORKER")
+        need(row["state"] == "ready" and not row.get("quality_pending"),
+             "NOT_READY_WORKER")
         if any(o["role"]=="worker" and o["issue"]==n for o in self.route_waiting):
             return None, None
         for rank, option in enumerate(self.eligible, 1):
@@ -960,11 +959,17 @@ class Queue:
             elif r["role"] == "worker":
                 need(plan_inputs.current(self,r),"STALE_WORKER_INPUTS")
                 need(not research_intake.missing(self,r),"WORKER_INPUT_REQUIRED")
-                if r.get("planning_basis"):direct_worker.validate_footprint(self,r)
                 if self.project.component:
                     self.store.delta().preflight(self.basis)
                     if r.get("dynamic"):
-                        need(self.dyn().prepare(self.basis,r["dynamic"]["request"])==r["dynamic"],"DYNAMIC_PLAN_STALE")
+                        # Keep the existing actual geometry check, not a
+                        # whole-model version equality test. Never reuse
+                        # old vertex IDs if their topology/dependencies changed.
+                        current = self.dyn().prepare(self.basis,r["dynamic"]["request"])
+                        need(current == dict(r["dynamic"],basis=self.basis),"DYNAMIC_PLAN_STALE")
+                        r["dynamic"] = current
+                if r.get("planning_basis"):direct_worker.validate_footprint(self,r)
+                if self.project.component:
                     r["resources"]=self.row_recorded(r)
                     a["grant"]=secrets.token_hex(16)
                 else:
