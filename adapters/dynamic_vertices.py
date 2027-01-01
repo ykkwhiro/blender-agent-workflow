@@ -55,20 +55,25 @@ def read_prefix(key):return "read-resource:"+sha(data(key))+":"
 def mesh_read_prefix(mesh):return "read-mesh-geometry:"+sha(data(mesh))+":"
 def mesh_write_prefix(mesh):return "point:mesh-geometry:"+sha(data(mesh))+":"
 
-def locks(project,plan):
+def validate_footprint(project,plan):
     p=project.model["dynamic_v1"];q=request(project,plan["request"])
     local=local_color(p,q) and plan["version"]==2
     need(plan["version"] in (1,2) and (plan["version"]!=2 or local) and plan["topology"]==p["meshes"][q["mesh"]]["topology"],"DYNAMIC_PLAN")
     h=plan["halo"]
     need(type(h) is list and h==sorted(set(h)) and all(type(i) is int and i>=0 for i in h)
          and (q.get("domain")=="CORNER" or set(q["indices"])<=set(h)) and len(h)<=p["max_halo"],"DYNAMIC_HALO")
-    lock_halo=h
-    tag=sha(data(q))
     if local:
         lock_halo=plan["lock_halo"];read=plan["read_resources"]
         need(type(lock_halo) is list and lock_halo==sorted(set(lock_halo)) and all(type(i) is int and i>=0 for i in lock_halo)
              and set(h)<=set(lock_halo) and len(lock_halo)<=p["max_halo"],"DYNAMIC_LOCK_HALO")
         need(type(read) is list and read==sorted(set(read)) and len(read)<=256 and all(type(k) is str and k.startswith(("block:","dependency:uv:","data:object_transform:")) for k in read),"DYNAMIC_READ_RESOURCES")
+    return q,local
+
+def locks(project,plan):
+    q,local=validate_footprint(project,plan)
+    lock_halo=plan["lock_halo"] if local else plan["halo"]
+    read=plan.get("read_resources")
+    tag=sha(data(q))
     result={"point:mesh-point:"+q["mesh"]+":"+str(i) for i in lock_halo}|{"dynamic:"+tag}
     if q["type"]!="color":result.update(mesh_write_prefix(q["mesh"])+str(i) for i in lock_halo)
     if q["type"]=="color":
@@ -134,14 +139,14 @@ class Dynamic:
     def prepare(self,pointer,req):
         req=request(self.project,req)
         plan=self.run(pointer,"prepare",request=req)
-        locks(self.project,plan)
+        validate_footprint(self.project,plan)
         return plan
     def validate_plan(self,plan,pointer=None):
         need(type(plan) is dict and set(plan)==({"version","basis","request","topology","halo","dependency","clearance_mm"}|
             ({"lock_halo","read_resources"} if plan.get("version")==2 else set())),"DYNAMIC_PLAN_SCHEMA")
         need(pointer is None or plan["basis"]==pointer,"DYNAMIC_PLAN_BASIS")
         self.model.validate(plan["basis"])
-        locks(self.project,plan)
+        validate_footprint(self.project,plan)
         need(self.prepare(plan["basis"],plan["request"])==plan,"DYNAMIC_PLAN_MISMATCH")
     def proposal(self,base,plan,desired):
         self.validate_plan(plan,base)
@@ -154,6 +159,8 @@ class Dynamic:
     def apply(self,base,latest,plan,patch,output):
         self.validate(base,plan,patch)
         need(not Path(output).exists(),"OUTPUT_EXISTS")
+        if latest==base:
+            return self.run(base,"apply",plan=plan,patch=patch,output=str(output))
         try:current=self.prepare(latest,plan["request"])
         except ValueError as e:raise ValueError("REBASE_CONFLICT DYNAMIC_DEPENDENCY "+str(e)) from e
         need(all(current.get(k)==plan.get(k) for k in ("version","topology","halo","dependency","lock_halo","read_resources")),"REBASE_CONFLICT DYNAMIC_HALO")

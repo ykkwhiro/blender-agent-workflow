@@ -307,12 +307,13 @@ class Delta:
         return changed
     def apply(self, base, latest, scope, patch, output):
         old=self.run(base); changed=self.validate(base,scope,patch,state=old)
-        now=old if latest==base else self.run(latest)
-        # Every entire reserved resource and dependency group must be unchanged.
-        lockset=set(locks(self.project,scope))
-        for k,s in self.resources.items():
-            affected="res:"+k in lockset or bool(resource_locks(s).intersection(lockset))
-            if affected: need(old[k]==now[k],"REBASE_CONFLICT "+k)
+        if latest!=base:
+            now=self.run(latest)
+            # Every entire reserved resource and dependency group must be unchanged.
+            lockset=set(locks(self.project,scope))
+            for k,s in self.resources.items():
+                affected="res:"+k in lockset or bool(resource_locks(s).intersection(lockset))
+                if affected: need(old[k]==now[k],"REBASE_CONFLICT "+k)
         need(not Path(output).exists(),"OUTPUT_EXISTS")
         comparison=None
         if any(self.resources[k]["type"] in ("hair_curves",legacy.TYPE) for k in changed) and latest!=base:

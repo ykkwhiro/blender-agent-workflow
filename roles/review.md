@@ -1,0 +1,1 @@
+Independently compare the pinned basis, candidate and reference images. Judge local acceptance, surrounding effects, overall quality and instructions. Pass only with positive local, surroundings, overall, instructions and within_scope booleans and result. Otherwise return revise with reason for one retry, or hold with reason for plan problems, uncertainty or owner consultation.

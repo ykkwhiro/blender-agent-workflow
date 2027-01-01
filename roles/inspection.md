@@ -1,0 +1,1 @@
+Inspect the assigned model against project instructions and supplied references. Post findings as research-ready Issues directly, with one priority label. Check posted numbers before resuming. Reply {"created_issues":[numbers]} or hold with a reason. During reconsider, read only the named ticket and post the reason there before answering.

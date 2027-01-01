@@ -1,0 +1,56 @@
+{
+  "project": "new-blender-work",
+  "owner": "your-user",
+  "repository": "your-user/your-private-repository",
+  "work_prefix": "work/component-",
+  "model": {
+    "strategy": "typed_blender_v1",
+    "root": "/absolute/private/project",
+    "seed_file": "seed.blend",
+    "candidate_directory": "integration-models",
+    "seed": {
+      "commit": "0000000000000000000000000000000000000000",
+      "branch": "candidate/initial",
+      "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "resources": {
+      "mat": {
+        "type": "material",
+        "data": "MaterialA",
+        "users": [
+          "Mesh:MeshA"
+        ],
+        "groups": [
+          "mat"
+        ],
+        "dependencies": [],
+        "uv_groups": []
+      }
+    }
+  },
+  "scopes": {
+    "mat": [
+      "mat"
+    ]
+  },
+  "workflow_v1": {
+    "perspectives": [
+      "overall"
+    ],
+    "max_findings": 4
+  },
+  "quality_v1": {
+    "conditions": [
+      {
+        "name": "front",
+        "scene": "Scene",
+        "camera": "Fixture Camera",
+        "lighting": "fixed",
+        "reference": "/private/reference.png",
+        "reference_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "percentage": 100,
+        "samples": 1
+      }
+    ]
+  }
+}
