@@ -14,9 +14,34 @@ with (root/"lock").open("a") as lock:
     def reply(v,write=False):
         if write: (root/"db").write_text(json.dumps(db))
         print(json.dumps(v)); sys.exit(0)
-    if endpoint=="user": reply(owner)
+    if endpoint=="user":
+        if (root/"trace").exists():
+            with (root/"trace").open("a") as trace:
+                print(method, endpoint, file=trace)
+        reply(owner)
     assert endpoint.startswith("repos/"+repo)
     path=endpoint[len("repos/"+repo):].lstrip("/")
+    if (root/"trace").exists():
+        from urllib.parse import parse_qs, urlsplit
+        with (root/"trace").open("a") as trace:
+            print(method, path or "repository", file=trace)
+        def public(i):
+            return {k:v for k,v in i.items() if k!="notes"}
+        if path.startswith("issues?"):
+            q=parse_qs(urlsplit(path).query)
+            assert q["state"]==["open"] and q["per_page"]==["1"] and q["sort"]==["created"]
+            wanted=set(q["labels"][0].split(","))
+            rows=[public(i) for i in db["issues"].values() if i["state"]=="open"
+                  and wanted<={x["name"] for x in i["labels"]}]
+            reply(sorted(rows,key=lambda i:i["number"])[:1])
+        if method=="GET" and path.startswith("issues/"):
+            i=db["issues"][path.split("/")[1]]
+            reply(i["notes"] if "/comments?" in path else public(i))
+        if method=="PATCH" and path.startswith("issues/"):
+            i=db["issues"][path.split("/")[1]]
+            i["labels"]=[{"name":s} for s in payload["labels"]]
+            i["state"]=payload.get("state",i["state"])
+            reply(public(i),True)
     if method=="GET":
         if path=="": reply({"full_name":repo,"private":True,"permissions":{"push":True}})
         if path.startswith("branches/"):
@@ -68,7 +93,7 @@ with (root/"lock").open("a") as lock:
             (root/"fail-before-issue").unlink();sys.exit(1)
         n=str(max(map(int,db["issues"]),default=0)+1)
         row={"number":int(n),"title":payload["title"],"body":payload["body"],"state":"open",
-             "locked":False,"assignees":[],"labels":[],"comments":0,"notes":[],"user":owner}
+             "locked":False,"assignees":[],"labels":[{"name":s} for s in payload.get("labels",[])],"comments":0,"notes":[],"user":owner}
         db["issues"][n]=row
         if (root/"lose-issue-ack").exists():
             (root/"lose-issue-ack").unlink();(root/"db").write_text(json.dumps(db));sys.exit(1)

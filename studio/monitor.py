@@ -26,8 +26,6 @@ VERSION = 1
 DEFAULT_THRESHOLDS = {
     "snapshot_fresh_s": 180,
     "runtime_fresh_s": 180,
-    "dispatch_stall_s": 180,
-    "assigned_s": 180,
     "quality_capture_s": 1800,
     "actor_missing_s": 120,
     "callback_s": 120,
@@ -48,6 +46,8 @@ OBSERVED_STATES = {"starting", "running", "succeeded", "failed", "stopped", "unk
 TERMINAL = {"succeeded", "failed", "stopped"}
 MODES = {"normal", "paused", "migration", "quota_wait", "offline"}
 WAIT_MODES = MODES - {"normal"}
+# Removed startup wait diagnostics; old saved alerts must not issue a false recovery.
+RETIRED_LAUNCH_ALERTS = {"ELIGIBLE_NOT_DISPATCHED", "ASSIGNMENT_NOT_STARTED", "INSTANCE_START_STALLED"}
 
 
 def parse_time(value):
@@ -85,12 +85,13 @@ def lock_start(history, worker, now):
 
 def thresholds(x):
     result = DEFAULT_THRESHOLDS.copy()
-    if not isinstance(x, dict) or set(x) - set(result):
+    if not isinstance(x, dict) or set(x) - set(result) - {"dispatch_stall_s", "assigned_s"}:
         raise ValueError("INVALID_MONITOR_THRESHOLDS")
     for k, v in x.items():
         if type(v) is not int or not 1 <= v <= 31_536_000:
             raise ValueError("INVALID_MONITOR_THRESHOLD " + k)
-        result[k] = v
+        if k in result:
+            result[k] = v
     return result
 
 
@@ -297,7 +298,7 @@ def notify(findings, prev, now, limits, uncertain):
                   "first_seen": before.get("first_seen", fmt(now)) if before else fmt(now),
                   "notified_at": fmt(now) if kind else fmt(last), "verified": True}
     for k, before in old.items():
-        if k in new or not isinstance(before, dict):
+        if k in new or not isinstance(before, dict) or before.get("code") in RETIRED_LAUNCH_ALERTS:
             continue
         if before.get("domain") in uncertain:
             # A broken or disconnected observation is not evidence of recovery.
@@ -444,35 +445,14 @@ def assess(project, payload, *, now=None, local_host=False):
         if status["status"] == "migration_required":
             add("MIGRATION_REQUIRED", "board", "info", "Current board requires explicit migration.",
                 {"seq": queue.board["seq"]}, "Use the documented drained migration and preflight.")
-        # Determine actual scheduler eligibility, never equate raw ready tickets with dispatchable work.
-        if status["status"] == "available" and runtime["mode"] not in WAIT_MODES:
-            last_claim = {}
-            for rows in history.values():
-                for r in rows:
-                    if r.get("event") in ("claim", "resume") and r.get("role") in project.roles:
-                        t = safe_time(r.get("at"), now)
-                        if t is not None:
-                            last_claim[r["role"]] = max(t, last_claim.get(r["role"], t))
-            for role in eligible:
-                old = safe_time(prev.get("eligible_since", {}).get(role), now)
-                since = old or now
-                if role in last_claim:
-                    since = max(since, last_claim[role])
-                eligible_since[role] = fmt(since)
-                wait = seconds(now, since)
-                if wait >= limits["dispatch_stall_s"]:
-                    add("ELIGIBLE_NOT_DISPATCHED", role, "warning",
-                        "Dispatcher has eligible work with available capacity but no recent observed claim.",
-                        {"role": role, "seconds_observed": wait,
-                         "eligible_issues": [o["issue"] for o in queue.eligible if o["role"] == role],
-                         "next": status["next"], "controller_mode": runtime["mode"]},
-                        "Check scheduler invocation, actor launcher and any unreported limit; use normal tick only after reconciliation.")
-        elif queue.ready_count or stats["ready_records"] or stats["review_wait"]:
-            add("WORK_WAITING", "queue", "info",
-                "Work is present but the current scheduler is waiting.",
-                {"queue_status": status["status"], "blocked_counts": dict(blocked),
-                 "whole_exclusive": stats["whole_exclusive"], "eligible": stats["eligible"]},
-                "Inspect prerequisites, current reservations and controller mode; do not bypass scheduler.")
+        # Waiting is a status, not a timeout anomaly.
+        if status["status"] != "available" or runtime["mode"] in WAIT_MODES:
+            if queue.ready_count or stats["ready_records"] or stats["review_wait"]:
+                add("WORK_WAITING", "queue", "info",
+                    "Work is present but the current scheduler is waiting.",
+                    {"queue_status": status["status"], "blocked_counts": dict(blocked),
+                     "whole_exclusive": stats["whole_exclusive"], "eligible": stats["eligible"]},
+                    "Inspect prerequisites, current reservations and controller mode; do not bypass scheduler.")
         if runtime["quality"] != "unknown":
             actors = runtime["records"]
             by_thread = collections.defaultdict(list)
@@ -532,12 +512,7 @@ def assess(project, payload, *, now=None, local_host=False):
                         "Pre-review quality capture has exceeded its expected duration; no reviewer has been launched.",
                         ev,"Inspect trusted capture process/spool and exact receipt; do not bypass the quality gate.")
                 continue
-            if r["state"] == "assigned" and wait >= limits["assigned_s"]:
-                if runtime["mode"] not in WAIT_MODES:
-                    add("ASSIGNMENT_NOT_STARTED", job, "warning",
-                        "Confirmed assignment has not reached durable start.", ev,
-                        "Inspect launcher/start receipt; do not start a duplicate actor.")
-            if r["state"] == "running" and stage_age >= limits[r["role"] + "_s"]:
+            if r["state"] == "running" and stage_age >= limits[r["role"] + "_s"] and not (a and a["state"] == "starting"):
                 add("RUNNING_STAGE_LONG", job, "warning",
                     "A durable stage has exceeded its configured duration.",
                     ev | {"event": r.get("event"), "stage_seconds": stage_age, "duration_lower_bound": not bool(starts)},
@@ -570,10 +545,6 @@ def assess(project, payload, *, now=None, local_host=False):
                         "Execution ended but the durable record remains running.",
                         ev | {"execution_state": a["state"], "seconds_since_end": waiting},
                         "Inspect task output and exact authenticated callback; do not replay uncertain finish.", domain="runtime")
-            elif a["state"] == "starting" and wait >= limits["actor_missing_s"]:
-                add("INSTANCE_START_STALLED", job, "warning",
-                    "Durable start exists but execution is still starting.", ev,
-                    "Inspect launch handoff and task status.", domain="runtime")
             elif a["state"] == "running" and a.get("heartbeat_at"):
                 heartbeat = parse_time(a["heartbeat_at"])
                 stale = seconds(now, heartbeat)

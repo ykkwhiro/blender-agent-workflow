@@ -130,7 +130,9 @@ def dependencies_current(q, r):
 
 
 def ready_valid(q,r):
-    return r.get("planning_basis")==r.get("basis")==q.basis and start_valid(q,r)
+    # The saved planning basis is provenance. In serial execution the edit
+    # binds to the current model on claim; only actual input changes matter.
+    return start_valid(q,r)
 
 
 def validate_footprint(q,r):
@@ -233,9 +235,7 @@ def prepare(q,r,a,x):
             need(set(requested)<=supported,"PLANNING_OPERATION_NOT_SUPPORTED_IN_SCOPE")
             draft["scope"]=scope
         draft["resources"]=q.row_recorded(draft)
-        if q.conflict(q.row_locks(draft),ignore=r["issue"]):
-            r.update(draft,reason="Reservation conflict; ready for safe reassignment after conflicting edit releases.")
-            return q.end(r,"ready","planning_wait")
+        need(set(q.active_rows)=={r["job"]},"SERIAL_BUSY")
         grant=secrets.token_hex(16)
     else:
         need(requested==["whole_blend"] and "vertex_request" not in x,"PLANNING_OPERATION_NOT_SUPPORTED_IN_SCOPE")

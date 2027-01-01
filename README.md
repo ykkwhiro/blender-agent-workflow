@@ -1,14 +1,14 @@
 # Blender Agent Workflow
 
-A project-neutral Blender collaboration controller: inspect and investigate
-issues, assign independent edit jobs, reserve conflicting resources, reconstruct
-verified patches on the latest model, and perform independent acceptance review.
-Durable inspection events, separate lower-cost duplicate routing, trusted render
-receipts (built-in named scenes or a trusted project shooting adapter), and a private review viewer are integrated in the complete workflow
-configuration. An optional read-only watchdog reports workflow stalls and inconsistent
-execution observations without running an LLM continuously.
+## Serial integration branch
 
-## Quick start
+The normal entry is [the serial Issue workflow](ISSUE_AUTHORITY.md). One
+writer advances the selected Issue through authenticated roles and independent
+review. Only the owner may approve a new working basis. This candidate has
+not been deployed. The remaining legacy documentation describes earlier
+releases and offline tools. Do not run a second writer.
+
+## Legacy reference
 
 Requirements: Python 3.12, Blender 4.3.x (tested with 4.3.2), GitHub CLI for
 live private-project operations, and Node.js for the optional connector tests.

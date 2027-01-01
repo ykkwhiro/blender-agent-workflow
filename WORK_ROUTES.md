@@ -139,10 +139,17 @@ a stopped writer. The writer itself handles completion and refill.
   `dispatch_once` and requires the receipt to echo it alongside contract and turn.
   A missing method prevents new reservations. An unconfirmed or reused context
   blocks delivery. The journal retains a fingerprint to detect reuse across jobs.
-- An optional adapter map `ticket_stages` can further restrict actors. An optional
-  `pick_ticket(actor, refs)` sees only issue IDs and stage names. It returns one
-  listed issue ID as a string or declines with None. The default worker takes
-  the first eligible item. The writer rechecks the choice before reserving it.
+  The trusted adapter must not expose its Git credentials, the repository checkout,
+  the ticket board, other assignments, or the host journal to a role. A role
+  receives only its current staged inputs and returns that assignment's output.
+  A staged folder and a fresh-context receipt alone do not establish filesystem
+  or account isolation. In particular, same-Work operation with a shared
+  authenticated checkout is not proof of this permission boundary; verify the
+  actual transport before production rollout.
+- An optional adapter map `ticket_stages` can further restrict actors. The producer
+  selects the first eligible ticket in scheduler order and rechecks it before
+  reserving it. No worker or adapter receives the queue or chooses from issue IDs.
+  `pick_ticket` is no longer called by the normal Work cycle.
 - The runtime checks fresh inventory before starting more work. A missing or
   uncertain start blocks additional starts in that role. It cannot trigger
   redelivery. A verified terminal releases the worker for another assignment.

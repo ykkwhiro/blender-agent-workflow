@@ -130,54 +130,21 @@ def graph_for(grow, tip):
 
 
 def reserve(r, project, grant=None, more=None):
-    cfg = project.controller_config
-    row = {
-        "id": project.ticket(r["issue"]),
-        "priority": r["priority"],
-        "queued": 1,
-        "state": "ready",
-        "scope": [],
-        "resources": [],
-    }
-    graph = graph_for(row, r["base"])
-    controller.compete(graph, cfg)
-    if more is None:
-        cmd, x = "reserve", {"scope": r["scope"]}
-    else:
-        row.update(
-            state="editing",
-            scope=r["scope"],
-            resources=r["resources"],
-            grant=grant,
-            base=r["base"],
-        )
-        cmd, x = "extend", {"scope": project.scopes_list(more), "grant": grant}
-    controller.operate(None, cfg, graph, cmd, project.worker_ids[0], row["id"], x)
-    need(row["state"] == "editing", "WAITING")
-    r.update(scope=row["scope"], resources=row["resources"])
-    return row["grant"]
+    """Keep edit authority and declared footprint, no resource competition."""
+    scope = project.scopes_list(r["scope"])
+    if more is not None:
+        need(grant is not None, "STALE_GRANT")
+        scope = project.scopes_list(sorted(set(scope) | set(project.scopes_list(more))))
+    r.update(scope=scope, resources=project.recorded_resources(scope))
+    return secrets.token_hex(16)
 
 
 class Queue:
-    def row_locks(self,r):
+    def row_recorded(self,r):
         if r.get("dynamic"):
             need(r.get("scope")==[dynamic.SCOPE],"DYNAMIC_SCOPE")
-            return sorted(dynamic.locks(self.project,r["dynamic"]))
-        return self.project.resources_for(r["scope"])
-    def row_recorded(self,r):
-        if r.get("dynamic"):return dynamic.recorded(self.project,r["dynamic"])
+            return dynamic.recorded(self.project,r["dynamic"])
         return self.project.recorded_resources(r["scope"])
-    def conflict(self,resources,ignore=None):
-        used={k for k,n in self.reserved.items() if n!=ignore}
-        req=set(resources)
-        if used and "model:exclusive" in req or "model:exclusive" in used or req.intersection(used):return True
-        if dynamic.conflicts(self.project,req,used):return True
-        # Whole shared Mesh-data dependency conflicts with any coordinate/halo
-        # reservation on that mesh, including a dynamically selected point.
-        for whole,points in ((req,used),(used,req)):
-            for k in whole:
-                if k.startswith("block:Mesh:") and any(x.startswith("point:mesh-point:"+k[len("block:Mesh:"):] + ":") for x in points):return True
-        return False
     def dyn(self):return self.store.dynamic()
     def __init__(self, store, research_only=False, *, local_host=False):
         self.local_host = local_host
@@ -223,18 +190,27 @@ class Queue:
         need(len(self.active_rows)==len(held)+sum(r["state"] in ("assigned","running") for r in self.inspections.values()),"INSPECTION_JOB_COLLISION")
         threads=[r["thread"] for r in self.active_rows.values() if r["state"]=="running"]
         need(len(threads)==len(set(threads)),"THREAD_BUSY")
+        # Serial execution is an explicit experiment. Never reinterpret a
+        # live parallel ledger; it must be drained before changing runtime.
+        need(len(self.active_rows)<=1, "SERIAL_DRAIN_REQUIRED")
+        review_wait = [n for n,r in self.rows.items() if r.get("state")=="review_wait"]
+        need(len(review_wait)<=1, "SERIAL_REVIEW_DRAIN_REQUIRED")
+        self.serial_review = review_wait[0] if review_wait else None
+        need(not review_wait or not self.active_rows, "SERIAL_DRAIN_REQUIRED")
         durable.validate(self)
+        # Compatibility view for monitoring and migration only. This is
+        # derived from current ticket state; no per-resource lock table.
         self.reserved={}
         if project.component:
             for n,row in self.rows.items():
-                if (row.get("role")=="worker" and not direct_worker.planning(row) and row.get("state") in ("assigned","running","review_wait")
-                        or row.get("role")=="review" and row.get("state") in ("assigned","running","review_wait")):
+                if (row.get("role")=="worker" and not direct_worker.planning(row)
+                        or row.get("role")=="review") and row.get("state") in ("assigned","running","review_wait"):
                     if review_reservation.released(self, row):
                         continue
-                    resources=self.row_locks(row)
-                    need(row["resources"]==self.row_recorded(row),"RESERVATION_CORRUPT")
-                    need(not self.conflict(resources),"RESERVATION_OVERLAP")
-                    self.reserved.update({x:n for x in resources})
+                    # Preserve the edit footprint for candidate verification;
+                    # it is never used to decide which other tickets can run.
+                    need(row["resources"]==self.row_recorded(row),"EDIT_FOOTPRINT_CORRUPT")
+                    self.reserved["serial:ticket"]=n
         single = bool(project.cfg.get(research_intake.FLAG) and not self.legacy)
         self.archived = {n for n,i in self.issues.items() if single and
                          (i["state"]=="closed" or self.rows.get(n,{}).get("state") in ("duplicate","reviewed"))}
@@ -289,21 +265,17 @@ class Queue:
             # tested operation-type/scope contract for component editing.
             if project.component and state=="ready" and not r.get("requested_types"):
                 state="discovered"
-            if state in ("ready", "review_wait") and r.get("basis") != self.basis:
-                if state == "ready":
-                    state = "discovered"
-                elif not project.component or project.whole(r.get("scope")):
-                    reason = "review_base_mismatch"
-            # A conflict-waited direct plan is already prepared. Reuse it
-            # unchanged if the exact basis and linked dependencies still agree;
-            # unrelated Issue transitions do not force repeated screening/planning.
+            # A pending plan is not an edit on the old model. Serial workers
+            # receive the current model at claim; a revision alone is not a
+            # reason to return a ready ticket to research. Keep the distinct
+            # base check on an already produced whole-model candidate.
+            if (state == "review_wait" and r.get("basis") != self.basis
+                    and (not project.component or project.whole(r.get("scope")))):
+                reason = "review_base_mismatch"
             if not reason and state=="ready" and r.get("planning_basis") and not direct_worker.ready_valid(self,r):
                 state="screened" if direct_worker.canonical_valid(self,r) else "discovered"
             if not reason and state=="ready" and not plan_inputs.current(self,r):
                 state="screened" if project.workflow and screen_retry.usable(self,n,r) else "discovered"
-            if not reason and project.component and state=="ready":
-                if self.conflict(self.row_locks(r)):
-                    reason="reservation_conflict"
             signature = None if project.workflow else screening.key(description(n, d, project))
             if not project.workflow and not reason and state == "discovered" and signature in seen:
                 reason = "duplicate_of:" + seen[signature]
@@ -348,6 +320,9 @@ class Queue:
         self.ready_count = sum(o["role"] == "worker" and not o.get("planning") for o in self.options)
         self.eligible = admit(project, self.options, self.active_rows.values(),
                               self.ready_count, role="research" if research_only else None)
+        if self.serial_review:
+            self.eligible = [o for o in self.eligible
+                             if o["issue"]==self.serial_review and o["role"]=="review"]
         if self.pending_promotion or self.outbox_status.get("hard_block") or self.outbox_status.get("completed_unregistered"):self.eligible=[]
         elif self.outbox_status.get("publishing") and self.board.get("outbox_prefer_claim"):
             # One pipeline admission after each receipt. Keep priority ranking
@@ -574,7 +549,7 @@ class Queue:
             "basis": self.basis,
             "basis_updated_at":basis_updated_at,
             "seq": self.board["seq"],
-            "max_workers": self.project.capacity["worker"],
+            "max_workers": min(1,self.project.capacity["worker"]),
             "capacities": self.project.capacity,
             "configured_max": self.project.total_limit,
             "effective_max": max_effective(self.project),
@@ -791,8 +766,8 @@ class Queue:
              and head == self.board["heads"].get(n), "STALE_SELECTION_HEAD")
         reason = text(x["reason"])
         row = self.rows[n]
-        need(row["state"] == "ready" and not row.get("quality_pending")
-             and row.get("basis") == self.basis, "NOT_READY_WORKER")
+        need(row["state"] == "ready" and not row.get("quality_pending"),
+             "NOT_READY_WORKER")
         if any(o["role"]=="worker" and o["issue"]==n for o in self.route_waiting):
             return None, None
         for rank, option in enumerate(self.eligible, 1):
@@ -918,6 +893,7 @@ class Queue:
         if cmd in ("tick", "claim-ready"):
             if not eligible:
                 return self.status(allowed_roles)
+            need(not self.active_rows, "SERIAL_BUSY")
             o = option if selection else eligible[0]
             route = work_routes.choose(self,o,getattr(self,"_work_policy",None))
             need(route is not None,"WORK_ROUTE_UNAVAILABLE")
@@ -983,13 +959,18 @@ class Queue:
             elif r["role"] == "worker":
                 need(plan_inputs.current(self,r),"STALE_WORKER_INPUTS")
                 need(not research_intake.missing(self,r),"WORKER_INPUT_REQUIRED")
-                if r.get("planning_basis"):direct_worker.validate_footprint(self,r)
                 if self.project.component:
                     self.store.delta().preflight(self.basis)
                     if r.get("dynamic"):
-                        need(self.dyn().prepare(self.basis,r["dynamic"]["request"])==r["dynamic"],"DYNAMIC_PLAN_STALE")
+                        # Keep the existing actual geometry check, not a
+                        # whole-model version equality test. Never reuse
+                        # old vertex IDs if their topology/dependencies changed.
+                        current = self.dyn().prepare(self.basis,r["dynamic"]["request"])
+                        need(current == dict(r["dynamic"],basis=self.basis),"DYNAMIC_PLAN_STALE")
+                        r["dynamic"] = current
+                if r.get("planning_basis"):direct_worker.validate_footprint(self,r)
+                if self.project.component:
                     r["resources"]=self.row_recorded(r)
-                    need(not self.conflict(self.row_locks(r)),"RESERVATION_CONFLICT")
                     a["grant"]=secrets.token_hex(16)
                 else:
                     a["grant"] = reserve(r, self.project)
@@ -1151,7 +1132,7 @@ class Queue:
             need(r["state"]=="assigned","ALREADY_STARTED")
             if cmd=="resume":need(x["seq"]==r["seq"],"STALE_RESUME")
             return direct_worker.stale(self,r,"Planning basis advanced before start.")
-        need(same_base or direct_worker.planning(r) or (self.project.component and r["role"]=="worker" and not self.project.whole(r["scope"])), "STALE_BASE")
+        need(same_base or direct_worker.planning(r), "STALE_BASE")
         d = self.info[n]
         need(not d["blocked"] and d["source"] == r["source"], "INPUT_CHANGED_OR_HELD")
         if cmd in ("resume", "start"):
@@ -1236,14 +1217,11 @@ class Queue:
                 now=self.dyn().prepare(self.basis,q)
                 need(all(now.get(k)==p.get(k) for k in ("version","dependency","halo","lock_halo","read_resources")),"REBASE_CONFLICT DYNAMIC_EXTEND")
                 draft=dict(r,dynamic=p)
-                need(not self.conflict(self.row_locks(draft),ignore=n),"RESERVATION_CONFLICT")
                 r.update(dynamic=p,resources=self.row_recorded(draft))
                 a["grant"]=secrets.token_hex(16)
             elif self.project.component:
                 scope=sorted(set(r["scope"])|set(self.project.scopes_list(x["scope"])))
                 self.project.scopes_list(scope)  # no mid-job escalation
-                locks=self.project.resources_for(scope)
-                need(not self.conflict(locks,ignore=n),"RESERVATION_CONFLICT")
                 if r.get("planning_basis"):
                     requested=x.get("operation_types",r["requested_types"])
                     need(type(requested) is list and requested and all(type(t) is str and t in direct_worker.types(self.project) for t in requested)

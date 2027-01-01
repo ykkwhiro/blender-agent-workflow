@@ -37,7 +37,7 @@ python -m studio.monitor --config PROJECT.json < monitor-input.json > monitor-ou
   "runtime": null,
   "expect_runtime": true,
   "previous": null,
-  "thresholds": {"dispatch_stall_s": 180, "reminder_s": 1800}
+  "thresholds": {"reminder_s": 1800}
 }
 ```
 
@@ -96,11 +96,9 @@ GitHubコネクタに接続したホストでは `launcher/monitor_connector.js`
 
 | 区分 | 判定 |
 |---|---|
-| ELIGIBLE_NOT_DISPATCHED | 同じscheduler条件で役割に実際のeligibleがあり、連続観測と確認済みclaim履歴から未dispatch時間を判定。予約競合/容量不足/全体排他/明示停止を除外 |
-| ASSIGNMENT_NOT_STARTED | 割当済み・永続start無しの長期化 |
 | RUNNING_INSTANCE_MISSING | 完全な実行観測で二回以上にわたり永続runningの実actorが見つからない |
 | INSTANCE_IDENTITY_MISMATCH / ORPHAN_INSTANCE / DUPLICATE_RUNNING_ACTOR | job/actor/roleの照合、余分な実行、重複actor |
-| TERMINAL_CALLBACK_MISSING / INSTANCE_START_STALLED / ACTOR_HEARTBEAT_STALE | 終端未callback、起動停滞、実heartbeatの鮮度 |
+| TERMINAL_CALLBACK_MISSING / ACTOR_HEARTBEAT_STALE | 終端未callback、実heartbeatの鮮度 |
 | RUNNING_STAGE_LONG / REVIEW_WAIT_LONG / RESERVATION_LONG | 段階時間・候補待ち・保護予約の滞留。長時間作業そのものは必ずしも失敗ではない |
 | PENDING_RECEIPT / RECEIPT_INCONSISTENT | 真に未投稿のpendingのみ（投稿済みのboard.pendingが残っていても正常） |
 | RESERVATION_OVERLAP / CORRUPT / CONFIG_MISMATCH / INCONSISTENT_JOB | 既存Queueの厳格なsnapshot整合性検査を利用 |
@@ -168,3 +166,5 @@ The flow report separates `worker_prepared`, `worker_research`,
 `planning_wait` and `planning_hold`. The `planning_to_decision` distribution
 uses consecutive start and decision records for the same planning job.
 `whole_claims` counts whole-model reservations, excluding grantless planning.
+
+起動待ち・未割当の時間超過は異常通知しない。実稼働の観測、状態表示、開始済みの実行異常と終了受付異常の検知は維持する。旧thresholdのdispatch_stall_s・assigned_sは互換入力としてのみ許容する。

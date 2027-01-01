@@ -11,7 +11,6 @@ from pathlib import Path
 from launcher import cold_handoff
 from launcher.event_host import EventHost
 from launcher.work_runtime import WorkRuntime
-from launcher.ticket_worker import TicketWorker
 from launcher.ticket_queue import pull_next, accepts
 from studio import completion, hold_retry, human_notify, monitor, operations, quality_report, work_routes
 from studio.api import data, need, sha
@@ -21,12 +20,11 @@ from studio.project import load
 
 class WorkCycle:
     def __init__(self, config=None, journal=None, port=None, *, host=None, runtime=None,
-                 worker_factory=TicketWorker, queue_pull=pull_next):
+                 queue_pull=pull_next):
         self.port = port
         self.waiting = {}
         self.host = self._connect(config, journal, port) if host is None else host
         self.runtime = WorkRuntime(self.host, port, self.waiting) if runtime is None else runtime
-        self.worker_factory = worker_factory
         self.queue_pull = queue_pull
 
     @staticmethod
@@ -289,9 +287,8 @@ class WorkCycle:
             if claims >= h.dispatch["max_steps"]:
                 self.waiting["refill"] = "batch_limit"
                 break
-            step = self.queue_pull(h, q, tip, roles, self.waiting, worker_factory=self.worker_factory,
-                             stages=getattr(self.port, "ticket_stages", None),
-                             pick=getattr(self.port, "pick_ticket", None))
+            step = self.queue_pull(h, q, tip, roles, self.waiting,
+                                   stages=getattr(self.port, "ticket_stages", None))
             if step:
                 if step.get("reconcile"):
                     return step | dict(dispatch=sent)
@@ -336,37 +333,9 @@ class WorkCycle:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config",required=True)
-    parser.add_argument("--journal",required=True)
-    parser.add_argument("--live",action="store_true")
-    parser.add_argument("--once",action="store_true")
-    args = parser.parse_args(argv)
-    plugins = list(entry_points(group="blender_workflow.host",name="native"))
-    if not args.live or len(plugins)!=1:
-        print(json.dumps(dict(status="live_required" if not args.live else "host_unavailable",
-                              started=False,delivered=False)))
-        return 2
-    # Same private journal for all invocations of this project.
-    with os.fdopen(os.open(args.journal,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),"r+b") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        return serve(args,plugins[0])
+    from launcher.same_work import main as issue_main
+    return issue_main(argv)
 
 
-def serve(args,plugin):
-    port = plugin.load()(load(args.config).identity)
-    cycle = WorkCycle(args.config,args.journal,port)
-    try:
-        for item in cycle.run(port.wait):
-            print(json.dumps(item,ensure_ascii=False),flush=True)
-            if item.get("reconcile"):
-                return 3
-            if args.once:
-                break
-    finally:
-        cycle.host.close()
-    return 0
-
-
-if __name__=="__main__":
+if __name__ == "__main__":
     raise SystemExit(main())

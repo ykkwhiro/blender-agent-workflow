@@ -1,6 +1,4 @@
-"""Deterministic role admission for full-model pipelines; no I/O or project special cases."""
-from collections import Counter
-
+"""Experimental serial admission. The producer admits one active assignment per project."""
 from .api import need
 
 MODEL_LANE = {"worker", "review"}
@@ -13,30 +11,20 @@ def research_load(project, ready, inflight):
 
 
 def admit(project, options, active_rows, ready_count, role=None):
-    """Ranked options already exclude held/assigned rows and invalid input.
-
-    A review consumes the same model lane as editing because accepting a full
-    candidate advances the only baseline. Research is read-only and may overlap.
-    Pending ready plans and all in-flight research count toward the backlog.
-    """
+    """Only the first eligible ticket may be claimed; no overlapping lanes."""
     active = list(active_rows)
-    counts = Counter(r["role"] for r in active)
-    need(all(counts[k] <= project.capacity[k] for k in counts), "ROLE_CAPACITY")
-    need(len(active) <= project.total_limit, "TOTAL_CAPACITY")
-    if not project.component:
-        need(sum(counts[k] for k in MODEL_LANE) <= 1, "MODEL_LANE_CONFLICT")
-    if len(active) >= project.total_limit:
+    need(len(active) <= 1, "SERIAL_DRAIN_REQUIRED")
+    if active or project.total_limit < 1:
         return []
     eligible = []
     for o in options:
         kind = o["role"]
         if role is not None and kind != role:
             continue
-        if counts[kind] >= project.capacity[kind]:
+        if project.capacity.get(kind,0) < 1:
             continue
-        if not project.component and kind in MODEL_LANE and any(counts[k] for k in MODEL_LANE):
-            continue
-        if kind == "research" and not research_load(project, ready_count, counts["research"])["headroom"]:
+        # Keep the configured limits on permitted work types, not parallel slots.
+        if kind == "research" and not research_load(project, ready_count, 0)["headroom"]:
             continue
         eligible.append(o)
     # Operator order affects research slots only, after admission. Never promote
@@ -51,6 +39,4 @@ def admit(project, options, active_rows, ready_count, role=None):
 
 
 def max_effective(project):
-    if getattr(project,"cfg",{}).get("research_intake_v1"):
-        return min(project.total_limit, sum(v for k,v in project.capacity.items() if k != "screen"))
-    return min(project.total_limit, sum(project.capacity.values()) if project.component else sum(project.capacity[k] for k in project.roles if k not in MODEL_LANE) + 1)
+    return int(project.total_limit > 0 and any(project.capacity.values()))

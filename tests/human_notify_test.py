@@ -94,24 +94,28 @@ class TestNotify(MonitorTests):
         new=self.notify(signals=self.envelope(s))["proposals"][0]
         self.assertNotEqual(new["episode"],p["episode"])
 
-    def test_stall_sustained_recovery_and_unknown(self):
+    def test_start_wait_no_proposal_and_real_missing_actor_alert(self):
         a=self.notify(runtime=self.runtime())
         self.assertEqual(a["proposals"],[])
-        self.advance(31)
-        a=self.notify(runtime=self.runtime());self.assertEqual(a["proposals"],[])
-        self.advance(20)
+        self.advance(300)
+        self.assertEqual(self.notify(runtime=self.runtime())["proposals"],[])
+        _, who=self.start("research")
+        self.advance(40)
+        self.assertEqual(self.notify(runtime=self.runtime())["proposals"],[])
+        self.advance(16)
         a=self.notify(runtime=self.runtime())
-        p=next(x for x in a["proposals"] if x["notification"]["code"]=="ELIGIBLE_NOT_DISPATCHED")
-        self.assertEqual(p["notification"]["category"],"stalled")
+        self.assertEqual(a["proposals"],[])
+        self.advance(21)
+        a=self.notify(runtime=self.runtime())
+        p=next(x for x in a["proposals"] if x["notification"]["code"]=="RUNNING_INSTANCE_MISSING")
         p=self.claim(p,runtime=self.runtime())
         self.notify(runtime=self.runtime(),feedback=[self.delivered(p)])
         self.advance(1)
         a=self.notify(payload=self.payload(runtime=None)|{"snapshot":{"error":"fixture unavailable"}})
         self.assertEqual(a["incidents"][p["incident"]]["status"],"unverified")
         self.assertFalse(any(q["incident"]==p["incident"] for q in a["proposals"]))
-        self.start("research")
         self.advance(1)
-        a=self.notify(runtime=self.runtime())
+        a=self.notify(runtime=self.runtime([{"job":who["job"],"thread":"r0","role":"research","state":"running"}]))
         self.assertEqual(a["incidents"][p["incident"]]["status"],"resolved")
 
     def test_planned_wait_no_false_alert(self):

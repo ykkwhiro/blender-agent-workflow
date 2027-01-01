@@ -19,6 +19,7 @@ from studio.dispatch import Queue
 from studio.project import Project, load
 from studio.issue_store import initial, read_records, encode
 from studio.monitor import assess, fmt
+from studio.work_routes import formats
 from launcher.monitor_adapter import local_host_inventory
 from dispatch_drill import fixture
 from rehearsal_store import Rehearsal
@@ -54,7 +55,7 @@ class MonitorTests(unittest.TestCase):
                    worker_ids=["w0", "w1"] if hybrid else ["w0"])
         cfg["model"]["root"] = str(self.root)
         self.project = Project(cfg)
-        self.cfg_path.write_bytes(data(cfg))
+        self.register_routes()
         records = {str(n): fixture(n) for n in issues}
         for i in records.values():
             i["user"]["login"] = cfg["owner"]
@@ -63,6 +64,21 @@ class MonitorTests(unittest.TestCase):
         self.store.delta = Mock(return_value=Mock())
         self.store.verify_candidate = Mock()
         self.now = datetime.now(UTC) + timedelta(seconds=5)
+
+    def register_routes(self, role=None, actor=None):
+        cfg = self.project.cfg
+        previous = cfg.get("work_routes_v1", {})
+        if role is None:
+            previous = {}
+            for a, r in (("r0", "research"), ("w0", "worker"), ("judge", "review")):
+                previous[a] = dict(mode="native", thread=a, role=r, enabled=True,
+                                   project=self.project.identity, **formats(r))
+        else:
+            previous = {a: e for a, e in previous.items() if e["role"] != role}
+            previous[actor] = dict(mode="native", thread=actor, role=role, enabled=True,
+                                   project=self.project.identity, **formats(role))
+        cfg["work_routes_v1"] = previous
+        self.cfg_path.write_bytes(data(cfg))
 
     def advance(self, sec):
         self.now += timedelta(seconds=sec)
@@ -98,6 +114,7 @@ class MonitorTests(unittest.TestCase):
         return {f["code"] for f in out["findings"] if not anomalies or f["investigate"]}
 
     def start(self, role, thread="r0"):
+        self.register_routes(role, thread)
         claim = self.call("tick")
         self.assertEqual(claim["job"]["role"], role)
         who = {"job": claim["job_id"], "thread": thread}
@@ -125,7 +142,7 @@ class MonitorTests(unittest.TestCase):
         cfg=self.project.cfg
         cfg["model"]["dynamic_v1"]={"meshes":{"Fixture Mesh":{"users":["Fixture Object"],"topology":"a"*64}},
                                   "max_edit":8,"max_halo":32,"max_rings":2,"max_change":.00025,"hair_clearance":.005}
-        self.project=Project(cfg);self.cfg_path.write_bytes(data(cfg))
+        self.project=Project(cfg);self.register_routes()
         records={"1":fixture(1)};records["1"]["user"]["login"]=cfg["owner"]
         self.path.write_bytes(data({"board":initial(self.project),"issues":records}))
         self.store=Rehearsal(self.path,self.project);self.store.delta=Mock(return_value=Mock())
@@ -153,27 +170,18 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(again["metrics"]["actual_running"], CAPS | {"research": 0, "worker": 0, "review": 0})
         self.assertEqual(again["notifications"], [])
 
-    def test_ready_stall_dedup_reminder_and_recovery(self):
+    def test_ready_wait_without_alert(self):
         self.reset(issues=(17,))
         self.research()
         first = self.report(runtime=self.runtime())
         self.assertEqual(first["metrics"]["eligible"]["worker"], 1)
-        self.assertNotIn("ELIGIBLE_NOT_DISPATCHED", self.codes(first))
-        self.advance(31)
+        self.advance(300)
         stalled = self.report(first["state"], self.runtime())
-        self.assertIn("ELIGIBLE_NOT_DISPATCHED", self.codes(stalled, True))
-        self.assertEqual(stalled["notifications"][0]["event"], "raised")
-        self.advance(10)
-        duplicate = self.report(stalled["state"], self.runtime())
-        self.assertEqual(duplicate["notifications"], [])
-        self.advance(55)
-        remind = self.report(duplicate["state"], self.runtime())
-        self.assertEqual(remind["notifications"][0]["event"], "reminder")
+        self.assertNotIn("ELIGIBLE_NOT_DISPATCHED", self.codes(stalled))
+        self.assertEqual(stalled["notifications"], [])
         _, who = self.start("worker", "w0")
-        normal = self.report(remind["state"], self.runtime([{"job": who["job"], "thread": "w0",
-                                                           "role": "worker", "state": "running"}]))
-        self.assertTrue(any(n["event"] == "cleared" and n["code"] == "ELIGIBLE_NOT_DISPATCHED"
-                            for n in normal["notifications"]))
+        normal = self.report(stalled["state"], self.runtime([{"job": who["job"], "thread": "w0",
+                                                            "role": "worker", "state": "running"}]))
         self.assertEqual(normal["metrics"]["actual_running"]["worker"], 1)
 
     def test_quota_and_migration_wait(self):
@@ -193,16 +201,20 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(migrating["metrics"]["eligible"]["research"], 0)
         self.assertEqual(migrating["notifications"], [])
 
-    def test_assignment_timeout(self):
+    def test_assignment_and_starting_wait_without_alert(self):
         a = self.call("tick")
         self.advance(50)
         out = self.report()
-        self.assertIn("ASSIGNMENT_NOT_STARTED", self.codes(out, True))
+        self.assertNotIn("ASSIGNMENT_NOT_STARTED", self.codes(out))
         self.assertIsNone(out["metrics"]["actual_running"])
         self.assertEqual(out["metrics"]["durable_assigned"]["research"], 1)
         self.call("start", job=a["job_id"], thread="r0")
-        ok = self.report(out["state"], self.runtime([{"job":a["job_id"],"role":"research","thread":"r0","state":"running"}]))
-        self.assertTrue(any(n["event"]=="cleared" and n["code"]=="ASSIGNMENT_NOT_STARTED" for n in ok["notifications"]))
+        self.advance(300)
+        starting = self.report(out["state"], self.runtime([{"job":a["job_id"],"role":"research","thread":"r0","state":"starting"}]))
+        self.assertNotIn("INSTANCE_START_STALLED", self.codes(starting))
+        self.assertNotIn("RUNNING_STAGE_LONG", self.codes(starting))
+        self.assertEqual(starting["metrics"]["actual_running"]["research"], 0)
+        self.assertEqual(starting["metrics"]["jobs"][0]["observed_actor_state"], "starting")
 
     def test_missing_actor_complete_only_and_unverified_not_cleared(self):
         a, who = self.start("research")
@@ -332,14 +344,17 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(new["metrics"]["repository"], "tester/fixture-b")
 
     def test_partial_snapshot_no_false_clear(self):
-        a = self.call("tick")
-        self.advance(50)
-        raised = self.report()
+        a, who = self.start("research")
+        self.advance(40)
+        first = self.report(runtime=self.runtime())
+        self.advance(16)
+        raised = self.report(first["state"], self.runtime())
+        self.assertIn("RUNNING_INSTANCE_MISSING", self.codes(raised, True))
         p = self.payload(raised["state"])
         p["snapshot"]["issues"][a["issue"]]["comments"] += 1
         bad = self.report(payload=p)
         self.assertIn("SNAPSHOT_INVALID", self.codes(bad, True))
-        self.assertTrue(any("ASSIGNMENT_NOT_STARTED" in k for k in bad["unverified_alert_ids"]))
+        self.assertTrue(any("RUNNING_INSTANCE_MISSING" in k for k in bad["unverified_alert_ids"]))
 
     def test_expected_runtime_unavailable_is_actionable(self):
         self.reset(issues=())

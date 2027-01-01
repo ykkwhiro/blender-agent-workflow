@@ -6,7 +6,7 @@ output. No provider calls, new ledger, final adoption, or implicit retries.
 from datetime import datetime
 import subprocess
 from .api import data, need, sha
-from . import durable, work_routes, hold_retry
+from . import durable, work_routes, hold_retry, tickets
 from .dispatch import PostCommitUnknown
 
 ACTIONS=("complete-and-dispatch","native-completion-contract")
@@ -123,16 +123,9 @@ def reserve_next(session, dispatch, expected, *, selection=None):
     """Sole host only. Reuse normal dispatch, stop before any provider intent."""
     need(session.live and not session.research_only,"COMPLETION_REQUIRES_LIVE_PRODUCER")
     q,tip=session.snapshot()
-    if selection is not None and q.rev is not None and tip != expected:
-        # Another worker won before our first possible write.
-        return {"reason": "ticket_changed"}
-    # Before the first CAS, initial inspection times are generated per read.
-    # Permit only the same empty origin, never an existing or changed tip.
-    if q.rev is None:
-        need(expected==(q.project.identity,None,0,expected[3],tip[4]) and tip[2]==0,
-             "COMPLETION_SNAPSHOT_CHANGED")
-    else:
-        need(tip==expected,"COMPLETION_SNAPSHOT_CHANGED")
+    # The old selection snapshot is not a guarantee requirement. Claim
+    # from a fresh eligible view; the actual write still uses its tip/CAS.
+    need(expected is None or expected[0] == q.project.identity, "COMPLETION_PROJECT")
     return _chain(session,q,tip,policy(dispatch,q),None,{},selection=selection)
 
 
@@ -203,30 +196,25 @@ def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=
             if not pending and not route:return stop("next_role_has_no_authorized_endpoint",next_role=next_["role"])
             phase="claim" if not pending else "outbox"
             def verify_choice(current):
-                # Issue comments/titles can change without a state-ref CAS.
-                # Re-evaluate exact scheduler and publication input before
-                # making any new reservation. An unexpected role is not claimed.
-                if kind is None and q.rev is None:
-                    need(current.rev is None and current.board["seq"]==0
-                         and current.project.identity==project.identity
-                         and data(current.project.cfg)==data(project.cfg),"COMPLETION_SNAPSHOT_CHANGED")
+                nonlocal next_, route, endpoint
+                # Keep the requested ticket/role, but never compare the full
+                # Issue list, previous priority, title, or comments. The
+                # fresh dispatcher still performs the actual claim.
                 if selection is not None:
-                    need(selection.bind(current), "COMPLETION_TICKET_CHANGED")
+                    need(selection.bind(current), "COMPLETION_TICKET_UNAVAILABLE")
                 work_routes.restrict(current,p)
-                if not pending:
-                    need(work_routes.choose(current,next_,p)==route, "COMPLETION_ROUTE_CHANGED")
-                same = data(current.issues) == data(q.issues)
-                if q.board["version"] == 4 and not same and not pending and next_:
-                    from .ledger import inputs
-                    n = next_["issue"]
-                    keys = set() if next_["role"] == "inspection" else {n}
-                    if next_["role"] in ("research","screen"):
-                        keys = set(q.info) - q.outbox_hidden
-                    same = (keys <= current.issues.keys() and
-                            data(inputs(current.issues, q.board, q.project, keys)) ==
-                            data(inputs(q.issues, q.board, q.project, keys)))
-                need(same and current.status()["next"]==next_
-                     and current.outbox_status==q.outbox_status,"COMPLETION_SCHEDULER_CHANGED")
+                if pending:
+                    # Maintenance-only request must not turn into an unexpected claim.
+                    current.eligible = []
+                else:
+                    candidates = [o for o in current.eligible
+                                  if tickets.option_identity(o) == tickets.option_identity(next_)]
+                    need(len(candidates) == 1, "COMPLETION_TICKET_UNAVAILABLE")
+                    current.eligible = candidates
+                    next_ = candidates[0]
+                    route = work_routes.choose(current,next_,p)
+                    need(route, "COMPLETION_ROUTE_UNAVAILABLE")
+                    endpoint = route if route["mode"] == "durable" else None
             tick=step("tick",{},confirm_claim=True,precheck=verify_choice)
             if not tick.get("launch") and not tick.get("quality_pending"):
                 if tick.get("status") in ("needs_repair","migration_required"):return stop("queue_requires_reconciliation",reconcile=True)
@@ -239,7 +227,7 @@ def _chain(session,q,tip,p,kind,x,*,reserve_only=False,study_check=None,arrival=
                 phase="dispatch";continue
             phase="claim_readback"
             current,tip=session.snapshot(expected=tip);row=current.active_rows.get(tick.get("job_id"))
-            need(row and row["state"]=="assigned" and row["seq"]==tick["seq"] and next_ and row["role"]==next_["role"],"COMPLETION_CLAIM_MISMATCH")
+            need(row and row["state"]=="assigned" and row["seq"]==tick["seq"] and next_ and row["role"]==next_["role"] and row["issue"]==next_["issue"],"COMPLETION_CLAIM_MISMATCH")
             claim={"project":project.identity,"job":row["job"],"role":row["role"],"claim_seq":row["seq"],
                    "claim_receipt":durable.receipt(current,row),"description":current.job(row) if row["role"]!="inspection" else tick["job"]}
             need(route and tick.get("work_assignment")==route and row.get("work_route")==work_routes.binding(route),
