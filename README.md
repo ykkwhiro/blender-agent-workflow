@@ -1,5 +1,50 @@
 # Serial Work 手順
 
+## 2ファイル設定（固定版 2216f1ad への追加）
+
+新形式は [project.json](templates/project.json) と [launch-map.json](templates/launch-map.json) の組で使用する。
+実行時に --config に渡すのは launch-map.json。従来の --config と workflow_policy.json の組も引き続き使用できる。
+
+| ファイル | 設定 |
+|---|---|
+| project.json | config に作品、モデル、部位と資源、検査条件、接続先。policy に元指示、許可範囲、操作種別、Astra対象。 |
+| launch-map.json | project_file はこのファイルからの相対パスまたは絶対パス。model_root と workspace は絶対パス。actors は担当IDから役割への対応。project_identity は変換時に計算した照合値。 |
+
+### 既存設定からの書き出し（オフライン）
+
+    python3 -B -m workflow.settings --config /private/workflow-config.json --workspace /private/jobs --out /private/new-settings
+    python3 -B -m workflow.settings --check /private/new-settings/launch-map.json
+
+モデルルートの workflow_policy.json を読み、作品識別値の一致を検証する。
+出力先には未作成のディレクトリを指定する。元ファイル、モデル、project_current.json、チケットは変更しない。
+旧 studio の project.json や外部ランチャー固有の launch-map.json は変換対象外。
+従来の config に含まれる旧起動用の拡張キーは互換性のため保持する。直列版の担当照合には actors を使う。
+外部の起動設定にモデル指定がある場合、必要に応じて launch-map.json の llms に担当IDとモデル名の辞書を指定する。
+実際のモデル選択とコンテキスト継承の制御は起動元で行う。
+
+--check は設定形式と識別値を照合する。実ファイルや外部接続の稼働確認は行わない。
+サンプルは架空の値を使用している。config の識別対象を変えると project_identity が変わる。
+新規作品の識別値は以下で確認できる。既存作品の不一致は設定と現行ポインタを調査し、値を安易に書き換えない。
+
+    python3 -B -c 'from workflow.project import Project; from studio.api import jsonfile; c=jsonfile("project.json")["config"]; c["model"]["root"]=jsonfile("launch-map.json")["model_root"]; print(Project(c).identity)'
+
+### 起動元との接続
+
+信頼する起動元から --actor を渡す。actors から工程を決め、inspection は issue に対応する。
+--workspace と --stage を明示する場合は設定との一致が必要。
+llms に登録した担当には実際に選択した --launch-model が必要。Astra制約と再編集の検証は従来どおり。
+以下は本番書き込みを伴う起動例。設定確認には上の --check を使用する。
+
+    python3 -B -m workflow --live --config /private/new-settings/launch-map.json --actor a --once
+
+### テスト
+
+    PYTHONPATH=tests:. python3 -B -m unittest -v test_settings test_preview test_serial
+
+## 従来の手順
+
+以下のコマンド例の project.json は従来の単独configの例。2ファイル版の project.json と区別する。
+
 Linux、Python 3.11 以降、requirements.txt の依存ライブラリ、Blender、実接続時のみ認証済み gh が必要。プロジェクト側で使用するコミットを固定し、リポジトリ直下で実行する。旧入口との同時稼働は禁止。
 
     python3 -B -m workflow --help

@@ -88,7 +88,9 @@ class Workflow:
 
     def check(self):
         project = load(self.args.config)
-        need(project.cfg == self.client.project.cfg and policy(self.client) == self.rules,
+        rules = project.rules if project.launch is not None else policy(self.client)
+        need(project.cfg == self.client.project.cfg and project.launch == self.client.project.launch
+             and rules == self.rules,
              "REGISTRATION_CHANGED")
         self.client.authorize()
 
@@ -374,9 +376,15 @@ def main(argv=None):
     parser.add_argument("--reserve-bytes", type=int, default=0)
     parser.add_argument("--resume", metavar="ISSUE:JOB")
     args = parser.parse_args(argv)
-    if not (args.live and args.actor and args.stage and args.workspace):
-        parser.error("requires --live, --actor, --stage and --workspace")
-    run(GitHub(True, load(args.config)), args)
+    if not (args.live and args.actor):
+        parser.error("requires --live and --actor")
+    project = load(args.config)
+    if project.launch is not None:
+        from .settings import configure
+        configure(project, args)
+    if not (args.stage and args.workspace):
+        parser.error("legacy config requires --stage and --workspace")
+    run(GitHub(True, project), args)
     return 0
 
 

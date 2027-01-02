@@ -1,0 +1,14 @@
+{
+  "format": "serial-launch-v1",
+  "project_file": "project.json",
+  "model_root": "/absolute/private/project",
+  "workspace": "/absolute/private/jobs",
+  "actors": {
+    "i": "inspection",
+    "a": "research",
+    "b": "plan",
+    "c": "edit",
+    "d": "review"
+  },
+  "project_identity": "e406ea1684ead17245d0c1f4efd7e46ffb4a0d79af57189440e006b0f07bf00e"
+}

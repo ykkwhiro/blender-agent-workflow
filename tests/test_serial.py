@@ -169,8 +169,22 @@ class DirectCLI(unittest.TestCase):
         self.single("a","research",STUDY,"plan-ready")
         self.single("b","plan",PLAN,"edit-ready")
 
+    def test_two_file_adoption(self):
+        from workflow.settings import export
+        self.prepare()
+        dest = self.root / "settings"
+        export(self.config, self.work, dest)
+        self.config = dest / "launch-map.json"
+        self.rules.rename(self.root / "unused-policy.json")
+        self.single("a","research",STUDY,"plan-ready")
+        self.single("b","plan",PLAN,"edit-ready")
+        self.assert_adoption()
+
     def test_auto_adoption(self):
         self.through_plan()
+        self.assert_adoption()
+
+    def assert_adoption(self):
         self.edit()
         p = self.start("a","research")
         self.assertEqual(self.read(p),dict(status="handoff",role="review"))

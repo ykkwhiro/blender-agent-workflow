@@ -6,6 +6,7 @@ from studio.api import data, jsonfile, need, sha
 
 class Project:
     def __init__(self, cfg):
+        self.launch = self.rules = None
         self.cfg = deepcopy(cfg)
         self.model, self.scopes = self.cfg["model"], self.cfg["scopes"]
         self.owner, self.repository, self.work_prefix = cfg["owner"], cfg["repository"], cfg["work_prefix"]
@@ -79,4 +80,9 @@ class Project:
 
 
 def load(path):
-    return Project(jsonfile(Path(path)))
+    path = Path(path)
+    cfg = jsonfile(path)
+    if cfg.get("format") == "serial-launch-v1":
+        from .settings import combine
+        return combine(path, cfg)
+    return Project(cfg)

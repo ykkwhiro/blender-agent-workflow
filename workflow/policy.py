@@ -6,8 +6,13 @@ MODEL = "gpt-6.3-astra"
 
 
 def policy(client):
-    cfg = jsonfile(client.model.root / "workflow_policy.json")
-    need(cfg["project"] == client.project.identity and cfg["instructions"].strip(), "PROJECT_POLICY")
+    if client.project.rules is not None:
+        return client.project.rules
+    return validate(jsonfile(client.model.root / "workflow_policy.json"), client.project.identity)
+
+
+def validate(cfg, identity):
+    need(cfg["project"] == identity and cfg["instructions"].strip(), "PROJECT_POLICY")
     need(isinstance(cfg["actors"], dict) and all(k and v in ROLES for k,v in cfg["actors"].items()),
          "ACTOR_POLICY")
     need(all(isinstance(n,str) and n.isdecimal() for n in cfg.get("astra_only", [])), "ASTRA_ISSUE")
